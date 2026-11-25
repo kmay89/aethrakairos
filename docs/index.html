@@ -25074,15 +25074,18 @@ function vinylHandoverAt(ctxNow, muteLag){ return ctxNow + (muteLag > 0 ? muteLa
 /* WHAT THE ELEMENT'S PLAYHEAD DID since the last clock, `elapsed` seconds ago
    at `rate`: 'jump' — it went where playing does not take it (a beat jump, a
    hot cue, a landing); 'stall' — it is waiting for bytes (`ready` false), or
-   crawling at under half the speed it should; '' — it played. A stall is not
-   a seek: read as one, the engaged tape was rewound onto the stalled playhead
-   at every clock, and replayed the same half second over and over. */
+   has crawled at under half the speed it should across 0.4 s at least (a
+   main thread under load reads a playhead that sticks for 100-150 ms and
+   then catches up: called a stall, the edge froze and the tape dropped out);
+   '' — it played. A stall is not a seek: read as one, the engaged tape was
+   rewound onto the stalled playhead at every clock, and replayed the same
+   half second over and over. */
 function vinylClockKind(ct, prev, elapsed, rate, ready){
   if (!isFinite(ct)) return '';
   if (!(prev >= 0)) return ready ? '' : 'stall';
   const want = (elapsed > 0 ? elapsed : 0) * (rate > 0 && isFinite(rate) ? rate : 1), moved = ct - prev;
-  if (moved < -0.02 || moved > want + 0.25) return 'jump';
-  if (!ready || (elapsed > 0.1 && moved < 0.5 * want)) return 'stall';
+  if (moved < -0.05 || moved > want + 0.25) return 'jump';
+  if (!ready || (elapsed >= 0.4 && moved < 0.5 * want)) return 'stall';
   return '';
 }
 // float PCM to the tape's int16, clipped rather than wrapped

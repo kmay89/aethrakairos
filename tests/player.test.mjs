@@ -10831,6 +10831,7 @@ await Promise.all(pending);
     assert.equal(K(10.2, 10, 0.5, 1, true), 'stall', 'it crawled');
     assert.equal(K(10.01, 10, 0.016, 1, false), 'stall', 'it is waiting for bytes');
     assert.equal(K(10, 10, 0.016, 1, true), '', 'a frame is too soon to call a crawl');
+    assert.equal(K(10.01, 10, 0.15, 1, true), '', '…and so is a playhead that stuck for 150 ms on a busy main thread (the edge froze, the tape dropped out)');
     assert.equal(K(7.4, 10, 0.5, 1, true), 'jump'); assert.equal(K(12, 10, 0.5, 1, true), 'jump');
     assert.equal(K(7.4, 10, 0.5, 1, false), 'jump', 'a seek that lands into a wait is still a jump');
     assert.equal(K(10, -1, 0, 1, true), '', 'no history: a plain clock');
