@@ -13652,6 +13652,11 @@ test('photosensitivity: the notice is on the first-run card and in the help', ()
   assert.ok(/<b>Photosensitivity\.<\/b>/.test(html), 'help carries the notice');
 });
 
+/* SETTLE EVERY ASYNC TEST BEFORE THE TOTALS, not only those written above the
+   mid-file await. One written below it printed its FAIL after the summary
+   line, and the exit code had already been read as 0: a red async test went
+   green. */
+await Promise.all(pending);
 console.log(`\n${passed} passed, ${failed} failed`);
 /* AND SAY SO IN THE EXIT CODE. Without this the suite printed its failures
    and exited 0, so `node tests/player.test.mjs` — the whole of the `unit`
