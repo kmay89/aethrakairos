@@ -10067,7 +10067,12 @@ const IS_IOS = /iP(hone|ad|od)/.test(navigator.userAgent)
      ?taplag= / ?mutelag=   milliseconds: how far the graph's output trails an
                    element's direct output (the tap), and how long a mute
                    takes to be heard. Measured by ear on the device, never
-                   "learned": nothing in JS can hear the direct output. */
+                   "learned": nothing in JS can hear the direct output. The
+                   platter's song tape (decks=direct) hands over on the same
+                   pair (vinylSongEdge, vinylHandoverAt): the checklist tunes
+                   ONE pair by ear on the booth's crossover AND on a grab and
+                   a lift; if no pair satisfies both, the tape needs its own
+                   lead (the tap may carry a capture delay the tape has not). */
 const IOS_GRAPH_DEFAULT = false;
 const IOS_TAP_LAG_S = 0.050, IOS_MUTE_LAG_S = 0.015;
 const IOS_ROUTE = (() => {
@@ -10784,7 +10789,7 @@ const MASTERLIM = {
     return Math.min(0, linToDb(this.gr));
   },
   async install(){
-    if (!AE.ctx || !AE.master || !AE.out || this.node || this._busy) return;
+    if (!AE.ctx || !AE.post || !AE.out || this.node || this._busy) return;
     const ctx = AE.ctx;
     this._busy = true;
     let node = null, kind = 'none';
@@ -10821,7 +10826,7 @@ const MASTERLIM = {
     }
     const g = ctx.createGain(); g.gain.value = 0;
     try {
-      AE.master.connect(node); node.connect(g); g.connect(AE.out);
+      AE.post.connect(node); node.connect(g); g.connect(AE.out);   // the post-master sum: the mix and the song tape both meet the rail
     } catch (e){ this._busy = false; return; }
     this.node = node; this.gain = g; this.kind = kind;
     // THE SWAP. Silent when nothing is playing; a 40 ms crossfade when
@@ -11091,13 +11096,19 @@ function ensureCtx(){
       send, hpLoop, inL, inR, delay, lpLoop, damp: lpLoop, fb, fbX, wet,
       rvSend, rvHp, rvPre, rvLp, rvWet, rvConv: null, rvPreset: '' };
   }
-  /* THE OUTPUT STAGE: master → (direct | limiter) → out → speaker. The direct
-     path is live from the first sample; the limiter takes the seat the moment
-     its module has loaded (MASTERLIM), and everything that listens to the
-     finished mix — the clip recorder, the probes — listens at AE.out. */
+  /* THE OUTPUT STAGE: master → post → (direct | limiter) → out → speaker. The
+     direct path is live from the first sample; the limiter takes the seat the
+     moment its module has loaded (MASTERLIM), and everything that listens to
+     the finished mix — the clip recorder, the probes — listens at AE.out.
+     AE.post is a unity sum after the master, and the song tape (iOS) joins
+     there: the element it stands in for never hears the slider the master
+     follows on that route, so a tape behind the master dropped every grab by
+     the slider (3.6 dB at the default, silence at zero) — yet the tape still
+     meets the rail. The piano stays on the master, and follows the slider. */
   AE.out = AE.ctx.createGain();
+  AE.post = AE.ctx.createGain();
   AE.direct = AE.ctx.createGain();
-  AE.master.connect(AE.direct); AE.direct.connect(AE.out);
+  AE.master.connect(AE.post); AE.post.connect(AE.direct); AE.direct.connect(AE.out);
   AE.out.connect(AE.ctx.destination);
   MASTERLIM.install();
   /* the analyser watches the bus gate, before the rack: the visuals follow the
@@ -11245,6 +11256,8 @@ function ensureCtx(){
        the graph still stamps, because its seeks are seams in its tape. */
     for (const ev of ['seeking', 'seeked', 'waiting', 'playing', 'emptied', 'loadstart'])
       a.addEventListener(ev, () => { if (d.a === a) d._tapeT0 = AE.ctx ? AE.ctx.currentTime : 0; });
+    // the user's mute holds (applyUserMute): an element something else unmuted meanwhile — a resume seek landing, a new record — is muted again
+    a.addEventListener('volumechange', () => { if (d.a === a && d._userMuted && AE.muted && !a.muted) a.muted = true; });
     // …and a jump, a stall or a reload under a loop this deck's tape holds or is cutting is the tape's business (LOOPER.broke)
     for (const ev of ['seeking', 'waiting', 'emptied'])
       a.addEventListener(ev, () => { if (d.a === a && typeof LOOPER !== 'undefined') LOOPER.broke(i, ev); });
@@ -11444,12 +11457,34 @@ function applyVolume(){
      master sits at unity and the hardware is the volume, in both routings. */
   if (AE.master) setMasterGain(IS_IOS && IOS_GRAPH ? 1 : v, 0.03);
   if (typeof VINYL !== 'undefined') VINYL.songVolume();   // the song tape (iOS) answers the slider and the mute as the element does
+  applyUserMute();
   if (AE.decks && !AE.graphLive){
     if (typeof MIXER !== 'undefined' && MIXER.phase === 'running'){
       MIXER.setVolumes(MIXER.lastF);         // the overlap owns the envelopes
       return;
     }
     DECKS.applyElementVolumes(v);          // one deck audible on the direct path: the one on air
+  }
+}
+
+/* THE USER'S MUTE, where the element is deaf to its volume (an iPhone's
+   direct decks). M wrote the slider to zero and nothing else: the element
+   played on at full, and only the song tape went quiet — so a grab under a
+   mute was silence and a lift was the music back. There the mute is the
+   element's own a.muted, flagged as the user's (d._userMuted), so the other
+   hands that mute an element — the platter's (VINYL._mute), a resume seek —
+   never clear it for the user, and the user's unmute never clears theirs.
+   Never under the route (IOS_GRAPH): DECKROUTE owns every element's mute. */
+function applyUserMute(){
+  if (!AE.decks) return;
+  const want = !!AE.muted && !AE.graphLive && !IOS_GRAPH && !elementHonoursVolume();
+  for (const d of AE.decks){
+    if (want){ d._userMuted = true; if (!d.a.muted) d.a.muted = true; }
+    else if (d._userMuted){
+      d._userMuted = false;
+      const held = (typeof VINYL !== 'undefined' && VINYL._songMuted === d) || d._seekPending || d._swapping;
+      if (!held) d.a.muted = false;
+    }
   }
 }
 
@@ -24998,6 +25033,58 @@ function vinylSongRate(duration, maxSr){
   const sr = Math.min(cap, Math.floor(VINYL_SONG_FRAMES / duration));
   return sr >= VINYL_SONG_MIN_SR ? sr : 0;
 }
+/* THE TAPE'S LEVEL IS THE ELEMENT'S. The tape stands in for an element, so
+   it answers exactly what that element answers: the slider only where the
+   element hears its volume (`honours`: iOS keeps it read-only, the hardware
+   buttons own the level), the record's loudness trim only where the graph
+   carries it (`trim`: only then does d.norm reach d.gain), and the user's
+   mute always. 1 on today's iPhone route: a grab no longer drops the music
+   by the slider's square and the trim. */
+function vinylSongGain(v, norm, honours, trim, muted){
+  if (muted) return 0;
+  const s = honours ? (v > 0 ? (v < 1 ? v : 1) : 0) : 1;
+  const k = s * (trim && norm > 0 && isFinite(norm) ? norm : 1);
+  return k < 1.5 ? k : 1.5;
+}
+/* DOES AN ELEMENT HEAR ITS VOLUME? Asked, not assumed from IS_IOS: write 0.5
+   and read it back (iOS drops the write and reads 1), then put it back. A
+   detached element is asked when none is given, so no deck sees a
+   volumechange, and that answer is kept on the function (it cannot change
+   under a page, and a cache in a `let` could be read before it was set). */
+function elementHonoursVolume(a){
+  if (!a && elementHonoursVolume.v != null) return elementHonoursVolume.v;
+  const x = a || (typeof document !== 'undefined' && document.createElement ? document.createElement('audio') : null);
+  if (!x) return true;
+  let ok = true;
+  try { const was = x.volume; x.volume = 0.5; ok = Math.abs(x.volume - 0.5) < 0.01; x.volume = was; } catch (e){ ok = false; }
+  if (!a) elementHonoursVolume.v = ok;
+  return ok;
+}
+/* THE HAND-OVER, element to tape and back, on DECKROUTE's own dials. The tape
+   is heard through the graph, which trails an element's direct output by the
+   tap lag: so its edge LEADS the element's playhead by that much music, as
+   the crossover seats B ahead of A (vinylSongEdge). And an element's mute is
+   heard the mute lag after a graph event written at the same moment: so the
+   tape's 6 ms fade is centred on that moment, as the crossover opens B's gain
+   (vinylHandoverAt). One dial pair, tuned by ear once, serves both — before,
+   each grab left a 10-40 ms hole and then repeated 23-53 ms of music, and
+   each lift doubled both sources and then skipped as much. */
+function vinylSongEdge(ct, rate, tapLag){ return ct + (tapLag > 0 ? tapLag : 0) * (rate > 0 && isFinite(rate) ? rate : 1); }
+function vinylHandoverAt(ctxNow, muteLag){ return ctxNow + (muteLag > 0 ? muteLag : 0) - VINYL_RAMP_SEC / 2; }
+/* WHAT THE ELEMENT'S PLAYHEAD DID since the last clock, `elapsed` seconds ago
+   at `rate`: 'jump' — it went where playing does not take it (a beat jump, a
+   hot cue, a landing); 'stall' — it is waiting for bytes (`ready` false), or
+   crawling at under half the speed it should; '' — it played. A stall is not
+   a seek: read as one, the engaged tape was rewound onto the stalled playhead
+   at every clock, and replayed the same half second over and over. */
+function vinylClockKind(ct, prev, elapsed, rate, ready){
+  if (!isFinite(ct)) return '';
+  if (!(prev >= 0)) return ready ? '' : 'stall';
+  const want = (elapsed > 0 ? elapsed : 0) * (rate > 0 && isFinite(rate) ? rate : 1), moved = ct - prev;
+  if (moved < -0.02 || moved > want + 0.25) return 'jump';
+  if (!ready || (elapsed > 0.1 && moved < 0.5 * want)) return 'stall';
+  return '';
+}
 // float PCM to the tape's int16, clipped rather than wrapped
 function vinylToTape(ch){
   const n = ch.length, o = new Int16Array(n);
@@ -25011,12 +25098,16 @@ function makeVinylSong(sr, L, R, tapeSr){
   S.step = S.tsr / S.sr;                // tape frames per output frame at 1x
   S.deckRate = 1;                       // the element's playbackRate: how fast the edge moves
   S.k = 1 / 32768;
+  S.onAt = -1; S.offAt = -1;            // the hand-over's fade, timed on the context's clock (vinylHandoverAt): -1 is now
+  S.held = false;                       // the element has stalled short of the edge: the edge waits for it (vinylSongCommand)
   return S;
 }
-/* THE CLOCK. The element's playhead, in seconds, as the main thread last read
-   it. A hard clock (engaging, a seek) puts the edge there at once; a soft one
-   (the running resync) only leans it there, so the edge never jumps under a
-   head riding it. Everything else is the shared command set. */
+/* THE CLOCK. The element's playhead, in seconds of song, as the main thread
+   last read it (led by the tap lag: vinylSongEdge). A hard clock (engaging)
+   puts the edge there at once; a soft one (the running resync) only leans it
+   there, so the edge never jumps under a head riding it — unless the element
+   really went somewhere else (m.jump, or more than a quarter second away).
+   Everything else is the shared command set. */
 function vinylSongCommand(S, m, now){
   if (!S || !m) return S;
   if (m.op === 'clock'){
@@ -25024,10 +25115,51 @@ function vinylSongCommand(S, m, now){
     if (typeof m.at === 'number' && isFinite(m.at)){
       let at = m.at * S.tsr; if (at < 0) at = 0; else if (at > S.cap - 3) at = S.cap - 3;
       const d = at - S.written;
-      S.written = (m.hard || Math.abs(d) > 0.25 * S.tsr) ? at : S.written + d * 0.25;
+      if (m.hard){ S.written = at; S.held = false; return S; }
+      /* A STALL IS NOT A SEEK. An element waiting for bytes stops while this
+         edge runs on at the deck's rate, and the next clock reads half a second
+         behind it: taken for a jump, the engaged tape was rewound onto the
+         stalled playhead, and replayed the same half second at every clock. So
+         the edge never goes back onto a stalled playhead: it waits (held: it
+         stops moving) until the element has caught up with it. */
+      if ((m.stall || S.held) && d < 0 && !m.jump){ S.held = true; return S; }
+      if (m.jump || Math.abs(d) > 0.25 * S.tsr){
+        /* THE EDGE JUMPED under an engaged record (a seek the platter did not
+           make: a beat jump, a hot cue, a landing a clock caught first). The
+           head goes with it, and the finger's place with the head, under the
+           snap's own fade. Left where it was, the head was clamped onto the new
+           edge (a cut back), or left seconds behind it with the finger's place,
+           and the spring wound the record to 8× chasing a place still under a
+           finger that had not moved. */
+        if (S.engaged){
+          if (S.gain > 0){ S.snapFrom = S.pos; S.snapU = 0; }
+          S.pos += d; if (S.pos < 0) S.pos = 0;
+          if (S.handFrom != null) S.handFrom += d;
+          if (S.handTo != null) S.handTo += d;
+          S.handToLast += d;
+        }
+        S.written = at;
+      } else S.written += d * 0.25;
+      S.held = !!m.stall;
     }
     return S;
   }
+  /* THE LANDING, in one message: the edge is put where the element really
+     landed (read at 'seeked', not the seek's aim, which vinylLanding may have
+     clamped to the song's end), and then the shared rebase moves the head and
+     the finger's place onto it. Without it the edge was wherever the last
+     clock had left it — the pre-seek playhead — and the next soft clock
+     jumped the head 2.8 s under the finger. */
+  if (m.op === 'rebase' && typeof m.at === 'number' && isFinite(m.at)){
+    let at = m.at * S.tsr; if (at < 0) at = 0; else if (at > S.cap - 3) at = S.cap - 3;
+    S.written = at; S.held = false;
+  }
+  /* THE HAND-OVER'S FADE waits for the moment the element's mute (or unmute)
+     is heard (vinylHandoverAt). A grab inside a let-go still waiting for its
+     moment re-takes a record that is still sounding: no dip, the head crossed
+     over to the edge (vinylCommand's engage). */
+  if (m.op === 'engage' && !S.engaged){ S.onAt = (typeof m.at === 'number' && isFinite(m.at)) ? m.at : -1; S.offAt = -1; }
+  if (m.op === 'release' && S.engaged) S.offAt = (typeof m.at === 'number' && isFinite(m.at)) ? m.at : -1;
   return vinylCommand(S, m, now);
 }
 /* ONE BLOCK of the song tape. Silence while the platter is not engaged (the
@@ -25036,7 +25168,7 @@ function vinylSongCommand(S, m, now){
    element's playhead: the same law as the room's live edge. */
 function vinylSongProcess(S, outL, outR, n, now){
   const cap = S.cap, L = S.ring[0], R = S.ring[1], k = S.k, st = S.step, sr = S.sr;
-  const adv = st * S.deckRate;
+  const adv = S.held ? 0 : st * S.deckRate;          // a stalled element's edge waits for it (vinylSongCommand)
   const w0 = S.written;
   let w = w0 + n * adv; if (w > cap - 3) w = cap - 3;
   S.written = w;
@@ -25059,15 +25191,20 @@ function vinylSongProcess(S, outL, outR, n, now){
   let pos = S.pos, g = S.gain, lpL = S.lpL, lpR = S.lpR, cg = S.cutG;
   for (let i = 0; i < n; i++){
     const ri = rd === 0 || i >= h ? rate : r0 + rd * ((i + 1) / h);
-    if (S.engaged){ if (g < 1){ g += S.gainStep; if (g > 1) g = 1; } }
-    else if (g > 0){ g -= S.gainStep; if (g < 0) g = 0; }
+    const tt = t0 + i / sr;                     // the hand-over's fade, to the sample (vinylHandoverAt)
+    if (S.engaged){ if (g < 1 && tt >= S.onAt){ g += S.gainStep; if (g > 1) g = 1; } }
+    else if (g > 0 && tt >= S.offAt){ g -= S.gainStep; if (g < 0) g = 0; }
     let live = w0 + i * adv - 2; if (live > cap - 3) live = cap - 3;
     let p = pos; if (p > live) p = live; if (p < 0) p = 0;
     let yl, yr;
     if (K > 1){ yl = vinylReadAir(L, cap, p, stepA, K) * k; yr = vinylReadAir(R, cap, p, stepA, K) * k; }
     else { yl = vinylRead(L, cap, p) * k; yr = vinylRead(R, cap, p) * k; }
     if (S.snapFrom >= 0){                       // the old head fades out under the new one
-      let q = S.snapFrom; if (q > live) q = live; if (q < 0) q = 0;
+      /* …read where it IS. The tape is the whole song, so an old head past the
+         edge (the edge jumped back under it) is still the music it was
+         playing; clamped to the edge, a backward jump's fade read the new
+         place on both sides and cut — a click. */
+      let q = S.snapFrom; if (q > cap - 3) q = cap - 3; if (q < 0) q = 0;
       const u = S.snapU;
       yl = vinylRead(L, cap, q) * k * (1 - u) + yl * u;
       yr = vinylRead(R, cap, q) * k * (1 - u) + yr * u;
@@ -25155,8 +25292,9 @@ function vinylWorkletSource(){
     'class MB8VinylSong extends AudioWorkletProcessor {',
     '  constructor(){ super(); this.S = null; this.n = 0; this.eng = false; this.done = 0;',
     '    this.port.onmessage = e => { const m = e.data || {};',
-    "      if (m.op === 'tape'){ this.S = (m.L && m.L.length) ? makeVinylSong(sampleRate, m.L, m.R, m.sr) : null; return; }",
-    "      if (m.op === 'eject'){ this.S = null; return; }",
+    "      if (m.op === 'tape'){ this.ejecting = false; this.S = (m.L && m.L.length) ? makeVinylSong(sampleRate, m.L, m.R, m.sr) : null; return; }",
+    // an eject (the booth closing in the same task as the drop) lets the release's fade run out first: nulled at once, the tape was cut dead
+    "      if (m.op === 'eject'){ if (this.S && (this.S.engaged || this.S.gain > 0)){ vinylSongCommand(this.S, { op: 'release', at: m.at }, currentTime); this.ejecting = true; } else this.S = null; return; }",
     '      vinylSongCommand(this.S, m, currentTime); }; }',
     '  process(inputs, outputs){',
     '    const out = outputs[0];',
@@ -25164,6 +25302,7 @@ function vinylWorkletSource(){
     '    const n = out[0].length, oR = out.length > 1 ? out[1] : out[0];',
     '    if (!this.S){ out[0].fill(0); oR.fill(0); return true; }',
     '    vinylSongProcess(this.S, out[0], oR, n, currentTime);',
+    '    if (this.ejecting && !this.S.engaged && this.S.gain <= 0){ this.S = null; this.ejecting = false; return true; }',
     '    const S = this.S, changed = S.engaged !== this.eng || (S.scriptDone | 0) !== this.done;',
     '    if (changed || ((++this.n & 7) === 0 && (S.engaged || S.gain > 0))){ this.eng = S.engaged; this.done = S.scriptDone | 0;',
     '      this.port.postMessage({ rate: S.platter.rate, mode: S.platter.mode, lag: (S.written - S.pos) / S.tsr, at: currentTime, engaged: S.engaged, gen: S.gen | 0, script: S.script ? 1 : 0, done: this.done }); }',
@@ -31257,9 +31396,10 @@ function makeVinylHand(i){
       this._gen++;
       if (this.song()){
         ensureResume();
-        VINYL._clock(true);                         // the edge is where the element is, exactly
-        this.post({ op: 'engage', gen: this._gen });
-        VINYL._mute(true);                          // …and the tape takes over from it under a 6 ms fade
+        VINYL._clock(true);                         // the edge is where the element is heard, exactly (vinylSongEdge)
+        // the element goes quiet now, and the tape fades in at the moment that mute is heard (vinylHandoverAt): DECKROUTE's crossover, to the sample
+        this.post({ op: 'engage', gen: this._gen, at: VINYL._handoverAt() });
+        VINYL._mute(true);
       } else this.post({ op: 'engage', gen: this._gen });
       if (typeof FX !== 'undefined') FX.hand();
       if (typeof FXPADS !== 'undefined') FXPADS.paint();
@@ -31271,8 +31411,9 @@ function makeVinylHand(i){
       this.engaged = false; this._oneShot = false; this._back = null; this._ptr = null; this.held = false; this._script = null; this._thrown = false;
       clearTimeout(this._snapT); this._snapT = 0;
       clearTimeout(this._nudgeT); this._nudgeT = 0;
-      this.post({ op: 'release' });
-      if (this.song()) VINYL._mute(false);          // element-direct: the element is the room again
+      // element-direct: the element is the room again — unmuted now, and the tape lets go at the moment that is heard (vinylHandoverAt)
+      this.post(this.song() ? { op: 'release', at: VINYL._handoverAt() } : { op: 'release' });
+      if (this.song()) VINYL._mute(false);
       if (typeof FXPADS !== 'undefined') FXPADS.paint();
     },
     // let go MUSICALLY: slip snaps home first (on the beat, when quantised); hold fetches the deck to the platter first
@@ -31313,13 +31454,15 @@ function makeVinylHand(i){
       const place = Math.max(0, d.a.currentTime - this.lagNow());
       // aimed at where the tape WILL be when the deck lands, through the motor's release ramp (vinylBackLead)
       const to = Math.max(0, this._landing(place) + vinylBackLead(this._seekLat, this.rate));
-      const b = { t0: ctx.currentTime, to, done: false };
+      const b = { t0: ctx.currentTime, to, done: false, late: false }, gen = this._gen;
       // a finger (a script, a held pad, a thrown record) that has the record again before the deck lands
       const holding = () => !!(this._ptr || this._script || this.held || this._thrown);
       const landed = () => {
         if (b.done) return;
         b.done = true;
         d.a.removeEventListener('seeked', landed);
+        // a landing after the timeout let go of it (below) is news only to the same engagement, with no newer hand-back in flight
+        if (b.late){ if (this.engaged && this._gen === gen && !this._back && holding()) this.rebase(); return; }
         const lat = ctx.currentTime - b.t0;
         // learn this deck's seek latency, so the next landing is tighter than this one
         if (lat > 0 && lat < 1) this._seekLat += (lat - this._seekLat) * 0.5;
@@ -31328,7 +31471,7 @@ function makeVinylHand(i){
            under the finger (the tape released mid-stroke, the rest of the drag
            dead). The deck is now where the platter was, so the head is moved
            to the live edge and the finger goes on from there (rebase). */
-        if (holding()){ this.post({ op: 'rebase' }); return; }
+        if (holding()){ this.rebase(); return; }
         this.drop();
         HAPTICS.pulse(false);
         if (this.i === AE.active && typeof mediaSessionPosition === 'function') mediaSessionPosition();
@@ -31337,8 +31480,30 @@ function makeVinylHand(i){
       this._back = b;
       window.__mb8VinylBack = { to, lead: this._seekLat, deck: this.letter(), quant: VINYL.quant };
       try { d.a.currentTime = to; } catch (e){ landed(); }
-      // a seek that never reports still lets go — unless a finger has the record, which keeps the tape and lets the next release re-aim
-      setTimeout(() => { if (b.done) return; if (holding()){ b.done = true; d.a.removeEventListener('seeked', landed); this._back = null; return; } landed(); }, 1500);
+      /* a seek that never reports still lets go — unless a finger has the record,
+         which keeps the tape and lets the next release re-aim. On the song tape
+         the element IS the edge, so its landing is still listened for: when it
+         comes, the head goes with it (else the next soft clock jumped it). */
+      setTimeout(() => {
+        if (b.done) return;
+        if (holding()){
+          this._back = null;
+          if (this.song()){ b.late = true; return; }
+          b.done = true; d.a.removeEventListener('seeked', landed); return;
+        }
+        landed();
+      }, 1500);
+    },
+    /* THE DECK HAS LANDED under a record still in hand: the head to the live
+       edge, the finger's place with it. On the song tape the edge is first put
+       where the element really landed, read now, at 'seeked', in the same
+       message (vinylSongCommand). */
+    rebase(){
+      if (!this.song()){ this.post({ op: 'rebase' }); return; }
+      const d = this.deck();
+      if (!d) return;
+      this.post({ op: 'rebase', at: VINYL._edgeOf(d) });
+      VINYL._clockSeen(d, false);
     },
     // where a held record lands: where it is, or the nearest beat/bar line of its deck's grid
     _landing(place){
@@ -31533,7 +31698,12 @@ function makeVinylHand(i){
       if (this.song()){
         // the record in hand is the one that was pressed, on the record on air: anything else takes the platter away
         if (this.i !== AE.active || !VINYL.songReady()){ this.drop(); return; }
-        if (now - VINYL._clockAt > 500) VINYL._clock(false);   // keep the edge on the element's playhead
+        /* keep the edge on the element's playhead — never while a seek is in
+           flight (currentTime reads the seek's target before the element has
+           moved: the edge was put there early, and the head clamped onto it),
+           and at once when the element stalls, resumes, or jumps */
+        const d = this.deck();
+        if (d && !this._back && !d.a.seeking && (now - VINYL._clockAt > 500 || VINYL._clockDue(d))) VINYL._clock(false);
       }
       // a finger holding the record still sends no events, and needs none: the hand is a place
       // the tape has a reach: past it, slip snaps home and hold fetches the deck
@@ -31662,7 +31832,7 @@ const VINYL = {
      plays on underneath as the live edge, so a slip is free and a hold is one
      seek. Pressed while the booth is open, ejected when it closes or the track
      changes: 32 MB at most, never two. The record on air's hand alone has it. */
-  songNode: null, _songGain: null, _song: null, _songMuted: null, _clockAt: 0,
+  songNode: null, _songGain: null, _song: null, _songMuted: null, _clockAt: 0, _clkCt: -1, _clkT: 0, _clkStall: false,
   // the element-direct deck can scratch where the audio thread can run a worklet and the music is not out on AirPlay
   // (never where the route can take the decks into the graph: there the booth scratches both decks for real)
   canSong(){
@@ -31685,22 +31855,25 @@ const VINYL = {
     });
     node.port.onmessage = e => { if (this.songMode()) this.for(AE.active)._onReport(e.data); };
     node.onprocessorerror = () => { this.drop(); this.songNode = null; this._song = null; };
-    /* into the master, through a gain that is the player's own level: the element
-       it stands in for answers the volume slider and the mute, so the tape does
-       too, and the limiter after the master is a rail the scratch cannot clear */
+    /* past the master, through a gain that is the element's own level (songVolume):
+       the tape answers exactly what the element it stands in for answers, and
+       the limiter after the post-master sum is a rail the scratch cannot clear */
     const gain = AE.ctx.createGain(); gain.gain.value = 0;
-    node.connect(gain); gain.connect(AE.master || AE.out || AE.ctx.destination);
+    node.connect(gain); gain.connect(AE.post || AE.master || AE.out || AE.ctx.destination);
     this.songNode = node; this._songGain = gain;
     this.songVolume();
     return node;
   },
-  // the song tape's level mirrors the player's: the slider, the mute, the record's loudness trim — a 20 ms ramp
+  /* the song tape's level is the ELEMENT's: the slider only where the element
+     hears its volume, the record's trim only where the graph carries it, the
+     mute always (vinylSongGain) — a 20 ms ramp. On today's iPhone route that
+     is unity: the element is at the hardware's level, and so is the tape. */
   songVolume(){
     const g = this._songGain;
     if (!g || !AE.ctx) return;
     const d = activeDeck();
-    const v = (AE.muted ? 0 : (el.vol ? parseInt(el.vol.value, 10) / 100 : 1)) * ((d && d.norm > 0) ? d.norm : 1);
-    try { g.gain.setTargetAtTime(Math.max(0, Math.min(1.5, v)), AE.ctx.currentTime, 0.02); } catch (e){}
+    const v = vinylSongGain(el.vol ? parseInt(el.vol.value, 10) / 100 : 1, d && d.norm, elementHonoursVolume(), !!AE.graphLive, !!AE.muted);
+    try { g.gain.setTargetAtTime(v, AE.ctx.currentTime, 0.02); } catch (e){}
   },
   /* PRESS THE RECORD NOW PLAYING. Called once when the booth opens and once
      per track change (not from every draw, as it used to be): what it costs
@@ -31782,21 +31955,43 @@ const VINYL = {
     window.__mb8VinylSong = null;
     if (this.songNode) try { this.songNode.port.postMessage({ op: 'eject' }); } catch (e){}
   },
-  // the element's playhead, to the tape: hard when the edge must be exactly there
+  /* the element's playhead, to the tape: hard when the edge must be exactly
+     there. Hard and soft alike it is led by the tap lag (vinylSongEdge), so the
+     soft clock no longer leans the edge back to the raw playhead; a soft one
+     says too what the element did since the last (vinylClockKind): a stall
+     the edge waits out, a jump the head goes with. */
   _clock(hard){
     const d = activeDeck();
     if (!d || !this.songNode) return;
-    this._clockAt = performance.now();
-    try { this.songNode.port.postMessage({ op: 'clock', at: d.a.currentTime, rate: d.a.playbackRate || 1, hard: !!hard }); } catch (e){}
+    const now = performance.now(), ct = d.a.currentTime;
+    const m = { op: 'clock', at: this._edgeOf(d), rate: d.a.playbackRate || 1, hard: !!hard };
+    if (!hard){
+      const k = vinylClockKind(ct, this._clkCt, (now - this._clkT) / 1000, m.rate, d.a.readyState >= 3);
+      if (k === 'stall') m.stall = true; else if (k === 'jump') m.jump = true;
+    }
+    this._clockAt = now; this._clockSeen(d, !!m.stall);
+    try { this.songNode.port.postMessage(m); } catch (e){}
     this.songVolume();
+  },
+  // where the element is heard, as the tape must be: its playhead led by the tap lag (DECKROUTE's dial)
+  _edgeOf(d){ return vinylSongEdge(d.a.currentTime, d.a.playbackRate || 1, IOS_TAP_LAG); },
+  // the moment an element mute written now is heard, on the context's clock, less half the tape's fade
+  _handoverAt(){ return AE.ctx ? vinylHandoverAt(AE.ctx.currentTime, IOS_MUTE_LAG) : 0; },
+  // what the tape was last told of this element: the next soft clock is read against it
+  _clockSeen(d, stall){ this._clkCt = d.a.currentTime; this._clkT = performance.now(); this._clkStall = !!stall; },
+  // a stall begun or ended, or a jump, since the last clock: told at once, not at the next half-second
+  _clockDue(d){
+    const k = vinylClockKind(d.a.currentTime, this._clkCt, (performance.now() - this._clkT) / 1000, d.a.playbackRate || 1, d.a.readyState >= 3);
+    return k === 'jump' || (k === 'stall') !== !!this._clkStall;
   },
   _mute(on){
     if (on){
       const d = activeDeck();
-      if (d && !d.a.muted){ d.a.muted = true; this._songMuted = d; }
+      // the user's mute (applyUserMute) is taken over too: an unmute while the hand has the record must not sound the element under it
+      if (d && (!d.a.muted || d._userMuted)){ d.a.muted = true; this._songMuted = d; }
     } else if (this._songMuted){
       const d = this._songMuted; this._songMuted = null;
-      if (!d._seekPending) d.a.muted = false;    // a resume seek still landing keeps its own mute
+      if (!d._seekPending && !d._userMuted) d.a.muted = false;    // a resume seek still landing keeps its own mute, and the user's is the user's
     }
   },
   /* ---- the pair, addressed together ---- */
