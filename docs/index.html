@@ -10403,6 +10403,17 @@ function hideAction(o){
   if (busy) return (o.hiddenFor || 0) >= HIDE_RESOLVE_S ? 'resolve' : 'wait';
   return 'give';
 }
+/* WHAT A TRACK CHANGE DOES TO THE SONG TAPE (VINYL.pressSong). The record is
+   pressed only for an open booth in song mode, and only when the record now
+   playing is not the one already pressed. A hidden page lets the old tape go
+   and presses nothing ('eject-only'): a locked iPhone left with the booth
+   open used to decode every new record behind the lock (a whole song of
+   float, then 19 MB of tape), which is memory iOS kills the tab over. The
+   show presses the record then playing. */
+function pressGate(o){
+  if (!o.songMode || !o.boothOpen || !o.keyChanged) return 'none';
+  return o.hidden ? 'eject-only' : 'press';
+}
 /* THE SAME-ELEMENT ADVANCE, and when it is right. Element-direct it is the
    whole of the iOS contract: one blessed element, every hand-off a src swap.
    With the decks in the graph, in the foreground, a blessed second deck can
@@ -31714,13 +31725,19 @@ const VINYL = {
      while the booth is open it asks itself again in a few seconds. The bytes
      come from the shared memo (the iOS warm has often already fetched them),
      and a pressing that is overtaken by the next track is aborted, not
-     finished for nobody. */
+     finished for nobody. A hidden page presses nothing (pressGate): the
+     old record's tape is let go FIRST — were the hidden return above the
+     eject, a stale 19 MB tape would be held under the old key for the whole
+     lock — and the show presses the record then playing. */
   pressSong(){
     clearTimeout(this._pressT); this._pressT = null;
     if (!this.canSong()) return;
     const key = this._songKey(), tr = player.tracks[player.cur];
-    if (!key || !tr || (this._song && this._song.key === key)) return;
+    const gate = pressGate({ hidden: document.hidden, boothOpen: typeof BOOTH !== 'undefined' && BOOTH.open, songMode: this.songMode(),
+                             keyChanged: !!(key && tr) && !(this._song && this._song.key === key) });
+    if (gate === 'none') return;
     if (this._song) this.ejectSong();
+    if (gate === 'eject-only') return;   // hidden: no fetch, no decode, no retry — the show presses it
     const d = activeDeck();
     const dur = (d && isFinite(d.a.duration) && d.a.duration > 0) ? d.a.duration : (tr.duration || 0);
     if (!(dur > 0)){ this._pressLater(); return; }   // not even the length is known yet
@@ -31746,12 +31763,19 @@ const VINYL = {
     try { if (navigator.audioSession && navigator.audioSession.type !== 'playback') navigator.audioSession.type = 'playback'; } catch (e){}
     const url = tr.url;
     // one decode at a time, on the same chain the waveforms use: never two songs of PCM in hand
+    /* A pressing queued before a hide whose turn (or whose bytes) comes behind
+       the lock is let go, not decoded for nobody: a track change a moment
+       before locking would otherwise still decode a whole song in the
+       background. The show presses it afresh. One already inside the decode
+       runs to its end, and its tape is kept like any pressed tape. */
     _peaksChain = _peaksChain.then(async () => {
       if (this._song !== s) return;
+      if (document.hidden){ this._song = null; return; }
       try {
         await this._seatSong();
         let buf = await BYTES.get(url, { signal: ctl.signal });   // its own copy: the decode may detach it
         if (this._song !== s) return;
+        if (document.hidden){ buf = null; this._song = null; return; }
         const Off = window.OfflineAudioContext || window.webkitOfflineAudioContext;
         let ac = null; try { ac = Off ? new Off(2, 1, tsr) : null; } catch (e){ ac = null; }
         let audio = await (ac || AE.ctx).decodeAudioData(buf);
@@ -31769,10 +31793,14 @@ const VINYL = {
       } catch (e){ if (this._song === s) s.state = 'failed'; }
     }).catch(() => {});
   },
-  // not ready to press yet: ask again shortly, for as long as the booth is open
+  /* not ready to press yet: ask again shortly, for as long as the booth is
+     open and the page in sight. The retry is a press put off, so it arms only
+     where the gate would press: a hidden page polling every 5 s pressed the
+     record behind the lock the moment its stream had come in. */
   _pressLater(){
     clearTimeout(this._pressT); this._pressT = null;
-    if (typeof BOOTH !== 'undefined' && BOOTH.open) this._pressT = setTimeout(() => this.pressSong(), 5000);
+    if (pressGate({ hidden: document.hidden, boothOpen: typeof BOOTH !== 'undefined' && BOOTH.open, songMode: this.songMode(), keyChanged: true }) === 'press')
+      this._pressT = setTimeout(() => this.pressSong(), 5000);
   },
   ejectSong(){
     clearTimeout(this._pressT); this._pressT = null;
@@ -31836,7 +31864,23 @@ for (const p of ['engaged', 'armed', 'slip', 'held', 'rate', 'mode', 'lag', '_mo
 
 // a pocketed phone must never be left holding a muted element: hidden, the platter lets go
 // (and on an iPhone with the decks in the graph too: a held platter never survives a pocket)
-document.addEventListener('visibilitychange', () => { if (document.hidden && (VINYL.songMode() || IS_IOS)) VINYL.drop(); });
+/* …and a hidden page holds nothing it can cheaply give back: the press retry
+   is called off (pressSong presses nothing hidden) and the painted tiles go —
+   they repaint from the detail in a frame. NOT the pressed record's tape: a
+   peek at the notification shade would then cost a 38 MB re-decode and a dead
+   platter on return. NOT the details either: the next deck's would only be
+   decoded again. On show, an open booth presses the record now playing — a
+   no-op if it is the one pressed, the new record if the track changed behind
+   the lock (DECKROUTE.onShow does nothing off the route). */
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden){
+    if (VINYL.songMode() || IS_IOS){
+      VINYL.drop();
+      clearTimeout(VINYL._pressT); VINYL._pressT = null;
+      if (typeof DECKWAVE !== 'undefined') DECKWAVE._tiles.clear();
+    }
+  } else if (typeof BOOTH !== 'undefined' && BOOTH.open && VINYL.songMode()) VINYL.pressSong();
+});
 
 /* THE EQ ON AN iPHONE is heard only while its decks are in the graph — never
    without the booth's graph, nor while a take is refused or not yet made (a

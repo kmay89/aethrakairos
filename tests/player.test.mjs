@@ -105,7 +105,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' VINYL_SONG_FRAMES, vinylSongRate, vinylToTape, makeVinylSong, vinylSongCommand, vinylSongProcess,' +
   ' SYN_TUNING, synSectionAt, synAhead, synFeatAhead, synCue, synSeamGlide, synKeyTerm, synDealSeed, synLookahead,' +
   ' iosMajor, iosGraphAllowed, iosRatesOk, IOS_SAME_TEMPO, IOS_SAME_DRIFT, IOS_SEAM_SEEK, IOS_SEAM_SEEKS, iosSeamPlan, pickOverride, lagOverride, srcClean, crossoverSource,' +
-  ' XO_TOL, XO_ACCEPT, XO_SEEKS, crossoverAligned, giveWinner, HIDE_RESOLVE_S, HIDE_RETRY_S, HIDE_TRIES, hideAction, stayPutRule,' +
+  ' XO_TOL, XO_ACCEPT, XO_SEEKS, crossoverAligned, giveWinner, HIDE_RESOLVE_S, HIDE_RETRY_S, HIDE_TRIES, hideAction, pressGate, stayPutRule,' +
   ' SENTINEL_FLOOR, sentinelTrip };';
 const S = new Function(code)();
 
@@ -13500,6 +13500,127 @@ test('stayPutRule: the element-direct contract unchanged; under the graph only h
   assert.equal(S.stayPutRule({ ...b, graph: true }), false, 'graph, visible, other deck blessed: the other deck');
   assert.equal(S.stayPutRule({ ...b, graph: true, hidden: true }), true, 'hidden: no cross-deck start behind a lock');
   assert.equal(S.stayPutRule({ ...b, graph: true, otherPrimed: false }), true, 'an unblessed deck is never started from a timer');
+});
+test('pressGate: a hidden track change ejects only; the show presses; a closed booth, the graph or the same record presses nothing', () => {
+  const b = { hidden: false, boothOpen: true, songMode: true, keyChanged: true };
+  assert.equal(S.pressGate(b), 'press', 'visible, booth open, song mode, a new record');
+  assert.equal(S.pressGate({ ...b, hidden: true }), 'eject-only', 'hidden: the old tape goes, nothing is decoded behind the lock');
+  assert.equal(S.pressGate({ ...b, hidden: true, keyChanged: false }), 'none', 'hidden, same record: the tape is kept');
+  assert.equal(S.pressGate({ ...b, keyChanged: false }), 'none', 'the record pressed is the record playing');
+  assert.equal(S.pressGate({ ...b, boothOpen: false }), 'none', 'booth closed: its close already ejected');
+  assert.equal(S.pressGate({ ...b, boothOpen: false, hidden: true }), 'none');
+  assert.equal(S.pressGate({ ...b, songMode: false }), 'none', 'the graph: the platters have the decks');
+  assert.equal(S.pressGate({ ...b, songMode: false, hidden: true }), 'none');
+});
+/* THE SONG TAPE BEHIND A LOCK, driven: VINYL.pressSong, _pressLater and
+   ejectSong sliced out of the page and run on stubs (a fetch and a decode
+   that can be held open), so what a locked iPhone does on a track change is
+   what this reads — not a copy of it. */
+function pressRig(){
+  const src = html.slice(html.indexOf('  pressSong(){'), html.indexOf("  // the element's playhead, to the tape"));
+  const log = { fetched: [], decoded: [], posts: [], timers: [], drops: 0 };
+  const ranges = { length: 1, start: () => 0, end: () => 200 };
+  const deck = { a: { duration: 200, currentTime: 10, buffered: ranges } };
+  const hold = () => { let open; const p = new Promise(r => { open = r; }); return { p, open }; };
+  const env = {
+    pressGate: S.pressGate, seamBuffered: S.seamBuffered, vinylSongRate: S.vinylSongRate, VINYL_SONG_LOW_SR: S.VINYL_SONG_LOW_SR, vinylToTape: S.vinylToTape,
+    IS_IOS: true, navigator: {}, document: { hidden: false }, BOOTH: { open: true }, FXPADS: { paint(){} },
+    player: { cur: 0, tracks: [{ url: 'a.mp3', duration: 200 }, { url: 'b.mp3', duration: 200 }] },
+    activeDeck: () => deck, AE: { ctx: null }, _peaksChain: Promise.resolve(),
+    gateBytes: null, gateDecode: null,
+    BYTES: { get: async url => { log.fetched.push(url); if (env.gateBytes) await env.gateBytes.p; return new ArrayBuffer(16); } },
+    window: { __mb8VinylSong: null, OfflineAudioContext: class {
+      constructor(c, n, sr){ this.sr = sr; }
+      async decodeAudioData(){ log.decoded.push(this.sr); if (env.gateDecode) await env.gateDecode.p;
+        const sr = this.sr; return { numberOfChannels: 1, sampleRate: sr, getChannelData: () => new Float32Array(sr) }; }
+    } },
+    setTimeout: (f, ms) => { log.timers.push(ms); return log.timers.length; }, clearTimeout: () => {},
+  };
+  const V = new Function('env', 'with (env) { return {\n' + src + '\n}; }')(env);
+  Object.assign(V, {
+    _pressT: null, _song: null,
+    songNode: { port: { postMessage: m => log.posts.push(m.op) } },
+    canSong: () => true, songMode: () => true, drop(){ log.drops++; }, async _seatSong(){},
+    _songKey(){ const t = env.player.tracks[env.player.cur]; return t ? t.url : ''; },
+  });
+  const settle = async () => { for (let i = 0; i < 4; i++) await env._peaksChain; };
+  return { V, env, log, hold, settle };
+}
+test('pressSong behind a lock: a hidden track change ejects only (no fetch, no decode, no retry); the show presses it; a press queued before the hide decodes nothing', async () => {
+  const { V, env, log, hold, settle } = pressRig();
+  V.pressSong(); await settle();
+  assert.deepEqual(log.fetched, ['a.mp3'], 'visible: the record is pressed');
+  assert.equal(V._song.state, 'ready'); assert.deepEqual(log.posts, ['tape']);
+  // the phone locks; the record runs out and the next one plays
+  env.document.hidden = true; env.player.cur = 1;
+  V.pressSong(); await settle();
+  assert.equal(V._song, null, 'the old record\'s tape is let go…');
+  assert.deepEqual(log.posts, ['tape', 'eject'], '…and the processor is told');
+  assert.equal(env.window.__mb8VinylSong, null);
+  assert.deepEqual(log.fetched, ['a.mp3'], 'nothing fetched behind the lock');
+  assert.equal(log.decoded.length, 1, 'nothing decoded behind the lock');
+  assert.deepEqual(log.timers, [], 'no retry armed behind the lock');
+  V.pressSong(); await settle();
+  assert.deepEqual(log.posts, ['tape', 'eject'], 'a second hidden call does nothing');
+  // the show presses the record now playing; again, with it current, is a no-op
+  env.document.hidden = false;
+  V.pressSong(); await settle();
+  assert.deepEqual(log.fetched, ['a.mp3', 'b.mp3'], 'the show presses the new record');
+  assert.equal(V._song.key, 'b.mp3'); assert.equal(V._song.state, 'ready');
+  V.pressSong(); await settle();
+  assert.deepEqual(log.fetched, ['a.mp3', 'b.mp3'], 'the record pressed is current: nothing more');
+  // a press queued on the chain before the hide, whose turn comes behind the lock
+  const busy = hold(); env._peaksChain = busy.p;
+  env.player.cur = 0; V.pressSong();
+  assert.equal(V._song.state, 'loading', 'queued behind the waveform decoder');
+  env.document.hidden = true; busy.open(); await settle();
+  assert.deepEqual(log.fetched, ['a.mp3', 'b.mp3'], 'its turn came hidden: not fetched');
+  assert.equal(log.decoded.length, 2, '…not decoded');
+  assert.equal(V._song, null, '…let go, so the show presses it afresh');
+  env.document.hidden = false; V.pressSong(); await settle();
+  assert.equal(V._song.key, 'a.mp3'); assert.equal(V._song.state, 'ready');
+  // …and one whose bytes arrive behind the lock
+  env.gateBytes = hold(); env.player.cur = 1; V.pressSong(); await Promise.resolve(); await Promise.resolve();
+  env.document.hidden = true; env.gateBytes.open(); env.gateBytes = null; await settle();
+  assert.equal(log.decoded.length, 3, 'its bytes came hidden: not decoded');
+  assert.equal(V._song, null);
+});
+test('_pressLater: no retry while hidden or with the booth closed; a decode in flight at the hide lands and is kept', async () => {
+  const { V, env, log, hold, settle } = pressRig();
+  V._pressLater(); assert.deepEqual(log.timers, [5000], 'visible, booth open: asked again in 5 s');
+  env.document.hidden = true; V._pressLater();
+  assert.deepEqual(log.timers, [5000], 'hidden: no retry');
+  env.document.hidden = false; env.BOOTH.open = false; V._pressLater();
+  assert.deepEqual(log.timers, [5000], 'booth closed: no retry');
+  env.BOOTH.open = true;
+  // the length not yet known: visible it retries, hidden it never gets that far
+  const dur = env.player.tracks[0].duration; env.player.tracks[0].duration = 0; const ad = env.activeDeck().a; ad.duration = NaN;
+  V.pressSong(); assert.deepEqual(log.timers, [5000, 5000], 'visible: the press is put off, not dropped');
+  V._song = null; env.document.hidden = true; V.pressSong();
+  assert.deepEqual(log.timers, [5000, 5000], 'hidden: no retry from pressSong either');
+  env.document.hidden = false; env.player.tracks[0].duration = dur; ad.duration = 200;
+  // a decode already running when the page hides cannot be stopped: its tape lands and is kept
+  env.gateDecode = hold(); V.pressSong();
+  for (let i = 0; i < 8 && !log.decoded.length; i++) await Promise.resolve();
+  assert.equal(log.decoded.length, 1, 'the decode is under way');
+  env.document.hidden = true; env.gateDecode.open(); await settle();
+  assert.equal(V._song.state, 'ready', 'a decode in flight at the hide lands');
+  assert.deepEqual(log.posts, ['tape'], '…and its tape is kept');
+  assert.deepEqual(env.window.__mb8VinylSong && env.window.__mb8VinylSong.key, 'a.mp3');
+});
+test('the hide releases the press retry and the tiles, never the tape or the details; the show re-presses; the eject comes before the hidden return', () => {
+  const ps = html.slice(html.indexOf('  pressSong(){'), html.indexOf('  _pressLater(){'));
+  const ej = ps.indexOf('if (this._song) this.ejectSong();'), hid = ps.indexOf("if (gate === 'eject-only') return;");
+  assert.ok(ej > 0 && hid > ej, 'pressSong lets the old tape go before a hidden page returns (else a stale tape is held under the old key)');
+  assert.ok(ps.includes('pressGate({ hidden: document.hidden, boothOpen: typeof BOOTH !== \'undefined\' && BOOTH.open, songMode: this.songMode(),'), 'pressSong asks the tested gate');
+  const pl = html.slice(html.indexOf('  _pressLater(){'), html.indexOf('  ejectSong(){'));
+  assert.ok(/pressGate\(\{ hidden: document\.hidden, boothOpen:[^}]*\}\) === 'press'\)\s*this\._pressT = setTimeout/.test(pl), '_pressLater arms only where the gate would press');
+  const v0 = html.indexOf("document.addEventListener('visibilitychange', () => {\n  if (document.hidden){\n    if (VINYL.songMode() || IS_IOS){");
+  assert.ok(v0 > 0, 'the platter\'s hide listener');
+  const vis = html.slice(v0, html.indexOf('\n});', v0));
+  assert.ok(vis.includes('VINYL.drop();') && vis.includes('clearTimeout(VINYL._pressT); VINYL._pressT = null;') && vis.includes('DECKWAVE._tiles.clear();'), 'hidden: the platter lets go, the retry and the tiles go');
+  assert.ok(!/ejectSong|_trim/.test(vis), 'never the tape (a peek would cost a re-decode) nor the details (decoded again)');
+  assert.ok(/\} else if \(typeof BOOTH !== 'undefined' && BOOTH\.open && VINYL\.songMode\(\)\) VINYL\.pressSong\(\);$/.test(vis), 'shown: an open booth presses the record now playing');
 });
 test('sentinelTrip: only 2-10 s after a load, only an advancing open deck, under the floor long enough for what the record says', () => {
   const b = { rms: 0, gainProduct: 1, sinceLoad: 5, quietFor: 3, sectionEnergy: 0.6, advancing: true, gateOpen: true, muted: false };
