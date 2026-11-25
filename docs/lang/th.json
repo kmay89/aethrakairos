@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "คิวแล้ว · กด PLAY เพื่อลองฟัง",
  "empty — LOAD a pick, or a pad": "ว่าง — LOAD เพลง หรือแตะแพด",
  "fader {pct}% to B": "เฟดเดอร์ {pct}% ไปทาง B",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "ปิดบูธขณะเฟดเดอร์ค้างอยู่ที่ {pct}% ไปทาง B — มิกซ์จะอยู่ตรงที่มือคุณปล่อยไว้ จนกว่าอัตโนมัติในบูธจะรับคืนไป",
  "loaded · cued at {time}": "โหลดแล้ว · คิวไว้ที่ {time}",
  "nothing to cue — LOAD a pick, or a pad": "ไม่มีอะไรให้ cue — LOAD เพลง หรือแตะแพด",
  "nothing to play — LOAD a pick, or a pad": "ไม่มีอะไรให้เล่น — LOAD เพลง หรือแตะแพด",

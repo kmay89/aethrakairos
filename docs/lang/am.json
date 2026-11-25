@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "ተዘጋጅቷል · ለማዳመጥ PLAY",
  "empty — LOAD a pick, or a pad": "ባዶ — በLOAD ምርጫ፣ ወይም ፓድ",
  "fader {pct}% to B": "ፌደር ወደ B {pct}%",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "ካቢናው ተዘግቷል፣ ፌደሩ ወደ B {pct}% ላይ ተይዞ — በካቢናው ውስጥ ያለው ራስሰር መልሶ እስኪወስደው ድረስ ድብልቁ እጅዎ በተወው ቦታ ይቆያል",
  "loaded · cued at {time}": "ተጭኗል · በ{time} ተዘጋጅቷል",
  "nothing to cue — LOAD a pick, or a pad": "ለcue ምንም የለም — በLOAD ምርጫ፣ ወይም ፓድ",
  "nothing to play — LOAD a pick, or a pad": "የሚጫወት ምንም የለም — በLOAD ምርጫ፣ ወይም ፓድ",

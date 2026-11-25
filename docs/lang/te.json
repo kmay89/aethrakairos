@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "క్యూ అయింది · వినడానికి PLAY",
  "empty — LOAD a pick, or a pad": "ఖాళీ — LOADతో ఒక ఎంపిక, లేదా ఒక ప్యాడ్",
  "fader {pct}% to B": "ఫేడర్ B వైపు {pct}%",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "ఫేడర్ B వైపు {pct}% వద్ద ఉండగానే బూత్ మూసుకుంది — బూత్‌లోని ఆటో తిరిగి తీసుకునే వరకు మీ చేయి వదిలిన చోటే మిక్స్ ఉంటుంది",
  "loaded · cued at {time}": "లోడైంది · {time} వద్ద క్యూ",
  "nothing to cue — LOAD a pick, or a pad": "cue చేయడానికి ఏమీ లేదు — LOADతో ఒక ఎంపిక, లేదా ఒక ప్యాడ్",
  "nothing to play — LOAD a pick, or a pad": "ప్లే చేయడానికి ఏమీ లేదు — LOADతో ఒక ఎంపిక, లేదా ఒక ప్యాడ్",

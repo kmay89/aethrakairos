@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "klaargezet · PLAY om voor te luisteren",
  "empty — LOAD a pick, or a pad": "leeg — LOAD een keuze, of een pad",
  "fader {pct}% to B": "fader {pct}% naar B",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "Cabine gesloten met de fader op {pct}% naar B — de mix blijft waar je hand hem liet tot AUTO, in de cabine, hem terugneemt",
  "loaded · cued at {time}": "geladen · klaargezet op {time}",
  "nothing to cue — LOAD a pick, or a pad": "niets te cuen — LOAD een keuze, of een pad",
  "nothing to play — LOAD a pick, or a pad": "niets af te spelen — LOAD een keuze, of een pad",

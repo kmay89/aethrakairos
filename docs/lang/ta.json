@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "க்யூவில் · கேட்க PLAY",
  "empty — LOAD a pick, or a pad": "காலி — LOAD மூலம் ஒரு தேர்வு, அல்லது ஒரு பேட்",
  "fader {pct}% to B": "ஃபேடர் B நோக்கி {pct}%",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "ஃபேடர் B நோக்கி {pct}%-இல் நிற்க பூத் மூடப்பட்டது — பூத்தில் உள்ள AUTO திரும்ப எடுக்கும் வரை, உங்கள் கை விட்ட இடத்திலேயே மிக்ஸ் இருக்கும்",
  "loaded · cued at {time}": "ஏற்றப்பட்டது · {time}-இல் க்யூ",
  "nothing to cue — LOAD a pick, or a pad": "cue செய்ய எதுவுமில்லை — LOAD மூலம் ஒரு தேர்வு, அல்லது ஒரு பேட்",
  "nothing to play — LOAD a pick, or a pad": "இயக்க எதுவுமில்லை — LOAD மூலம் ஒரு தேர்வு, அல்லது ஒரு பேட்",

@@ -13589,7 +13589,7 @@ test('the iPhone hand-back keeps its raise: no seam finish or take trim writes t
 });
 test('the route in the player: gated, opt-in, and today\'s code wherever it is not on', () => {
   assert.ok(html.includes('const IOS_GRAPH_DEFAULT = false;'), 'A4: the route ships off');
-  const boothToggle = html.slice(html.indexOf('const BOOTH = {'), html.indexOf('const BOOTH = {') + 2500);
+  const b0 = html.indexOf('const BOOTH = {'), boothToggle = html.slice(b0, html.indexOf('\n  keyRGB(tr){', b0));   // the whole of toggle(), however long its close grows
   assert.ok(boothToggle.includes('if (IOS_GRAPH) DECKROUTE.boothOpened();\n      else if (VINYL.songMode()) VINYL.pressSong();'), 'the booth takes the decks only where the gate is open, today\'s song tape otherwise');
   assert.ok(boothToggle.includes('if (IOS_GRAPH) DECKROUTE.boothClosed();'), '…and gives them back on close');
   assert.ok(html.includes("return !!(IS_IOS && !IOS_GRAPH && !AE.graphLive && AE.ctx"), 'no song tape where the route can run');

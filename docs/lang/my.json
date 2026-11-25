@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "အသင့်ပြင်ထားသည် · နားထောင်ရန် PLAY",
  "empty — LOAD a pick, or a pad": "ဗလာ — LOAD ဖြင့် ရွေးချယ်မှု သို့မဟုတ် pad တစ်ခု",
  "fader {pct}% to B": "ဖေဒါ B ဘက်သို့ {pct}%",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "ဖေဒါကို B ဘက်သို့ {pct}% တွင် ထားလျက် ခန်းလေး ပိတ်လိုက်သည် — ခန်းလေးထဲရှိ AUTO က ပြန်ယူသည်အထိ မစ်သည် သင့်လက် ထားခဲ့သည့်နေရာတွင် ရှိနေမည်",
  "loaded · cued at {time}": "တင်ပြီးပါပြီ · {time} တွင် အသင့်ပြင်ထားသည်",
  "nothing to cue — LOAD a pick, or a pad": "cue လုပ်စရာ မရှိပါ — LOAD ဖြင့် ရွေးချယ်မှု သို့မဟုတ် pad တစ်ခု",
  "nothing to play — LOAD a pick, or a pad": "ဖွင့်စရာ မရှိပါ — LOAD ဖြင့် ရွေးချယ်မှု သို့မဟုတ် pad တစ်ခု",
