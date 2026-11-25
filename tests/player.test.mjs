@@ -11375,6 +11375,212 @@ test('the booth wiring: held cues let go with the booth and the window, booth bu
   assert.ok(sb.includes('h.script(key, { hold: false })') && sb.includes('ev.detail !== 0 || kAt()'), 'a bare click (AT activation) plays the pattern once, a key\'s own click never twice');
 });
 
+/* THE BOOTH CLOSING UNDER A HAND. Esc or D mid-drag hid the panel under a
+   gesture whose up never came, and its moves read the rect of a panel on its
+   way out: B's end to the band, a seek to the lanes and strips. The real
+   wiring, run on fake elements: a pointer target whose rect the test sets and
+   whose capture release raises its lostpointercapture at once (the strictest
+   browser), with stubs that record what the hand did. */
+const fakeTarget = (rect, log) => {
+  const on = {}, cap = new Set();
+  const t = {
+    rect, value: '0', style: {}, _drag: false, cap,
+    addEventListener(type, fn){ (on[type] = on[type] || []).push(fn); },
+    fire(type, ev){
+      const e = Object.assign({ pointerType: 'mouse', button: 0, pointerId: 1, clientX: 0, clientY: 0, timeStamp: 0, preventDefault(){} }, ev);
+      for (const fn of on[type] || []) fn(e);
+    },
+    getBoundingClientRect(){ return t.rect; },
+    setPointerCapture(id){ cap.add(id); },
+    hasPointerCapture(id){ return cap.has(id); },
+    releasePointerCapture(id){ if (!cap.delete(id)) return; if (log) log.push('release capture'); t.fire('lostpointercapture', { pointerId: id }); },
+    focus(){ if (log) log.push('focus'); },
+  };
+  return t;
+};
+const ZERO = { left: 0, top: 0, width: 0, height: 0 };
+test('the booth closing under the band: the handle freezes, the hand is let go of at once, a press on a closing booth is no hand, its input events are ignored', () => {
+  const src = html.slice(html.indexOf('function wireXfader(){'), html.indexOf('function wireFxRack(){'));
+  const pos = src.slice(src.indexOf('const posOf = ev => {'), src.indexOf('const recentre = () => {'));
+  assert.ok(pos.includes('if (!BOOTH.open) return null;') && pos.includes('if (!(r.width > XF_REACH * 2)) return null;') && !pos.includes('Math.max(1,'),
+    'posOf reads nothing on a closing booth or a 0 px rail');
+  const log = [], BAND = { left: 100, top: 0, width: 344, height: 44 };
+  const xf = fakeTarget(BAND, log);
+  let verdict = { act: 'hold', slot: -1 }, clock = 0;
+  const DECKS = {
+    fader: { x: 0, hand: false, glide: 0, curve: 'power', mode: 'rest' },
+    hand(){ log.push('hand'); },
+    faderGrab(x){ log.push('grab ' + x); this.fader.hand = true; if (x != null) this.fader.x = x; return true; },
+    faderMove(x){ log.push('move ' + x); if (this.fader.hand) this.fader.x = x; return true; },
+    faderRelease(){ log.push('fader release'); const was = this.fader.hand; this.fader.hand = false; return was ? verdict : { act: 'none', slot: -1 }; },
+  };
+  const BOOTH = { open: true, faderWhy: () => 'why', handDone(s){ log.push('handDone ' + s); }, nudgeFader(x){ log.push('nudge ' + x); } };
+  const ctx = { el: { xfader: xf }, BOOTH, DECKS, MIXER: { phase: 'idle', cancel(){} }, AE: { graphLive: true },
+    XF_REACH: 22, XF_DBL_REACH: S.XF_DBL_REACH, xfaderDoubleTap: S.xfaderDoubleTap, clamp01: S.clamp01,
+    performance: { now: () => (clock += 1000) }, toast: m => log.push('toast ' + m), directWhy: () => '', T: s => s, PERSIST: { poke(){} } };
+  vm.createContext(ctx);
+  vm.runInContext(src + '\nwireXfader();', ctx);
+  const at = f => 100 + 22 + f * 300;            // the rail: 344 px less the reach at both ends
+  xf.fire('pointerdown', { pointerId: 1, clientX: at(0.5) });
+  assert.ok(log.includes('grab 0.5') && xf.cap.has(1) && xf._drag, 'the hand takes the handle at 0.5: ' + log.join(', '));
+  xf.fire('pointermove', { pointerId: 1, clientX: at(0.6) });
+  assert.ok(Math.abs(DECKS.fader.x - 0.6) < 1e-9, 'a move on the open booth moves it');
+  BOOTH.open = false;                            // Esc: boothOut plays, the band still drawn
+  xf.fire('pointermove', { pointerId: 1, clientX: at(0.2) });
+  assert.ok(Math.abs(DECKS.fader.x - 0.6) < 1e-9, 'the closing animation freezes the handle: ' + DECKS.fader.x);
+  BOOTH.open = true; xf.rect = ZERO;             // …and a 0 px rail (display:none) is no rail: the old floor read it as B's end
+  xf.fire('pointermove', { pointerId: 1, clientX: 300 });
+  assert.ok(Math.abs(DECKS.fader.x - 0.6) < 1e-9, 'a 0 px rect is not B\'s end: ' + DECKS.fader.x);
+  // the close's let-go: synchronous, the state cleared before the capture goes, released once
+  log.length = 0;
+  const v = BOOTH._xfLetGo();
+  assert.equal(v.act, 'hold', 'the verdict is handed to the close');
+  assert.ok(!DECKS.fader.hand && !xf._drag && !xf.cap.has(1), 'fader.hand is false at once, the capture gone');
+  assert.deepEqual(log, ['fader release', 'release capture'], 'one release, before the capture went (the lostpointercapture it raised found nothing)');
+  xf.rect = BAND;
+  xf.fire('pointermove', { pointerId: 1, clientX: at(0.9) }); xf.fire('pointerup', { pointerId: 1, clientX: at(0.9) });
+  assert.ok(Math.abs(DECKS.fader.x - 0.6) < 1e-9 && log.length === 2, 'the gone hand\'s moves and up do nothing: ' + log.join(', '));
+  assert.deepEqual({ ...BOOTH._xfLetGo() }, { act: 'none', slot: -1 }, 'nothing held, nothing to let go');
+  verdict = { act: 'commit', slot: 1 };
+  xf.fire('pointerdown', { pointerId: 2, clientX: at(1) });
+  log.length = 0; BOOTH._xfLetGo();
+  assert.ok(log.includes('handDone 1'), 'a commit at the close is the hand\'s done, as any let-go\'s');
+  // a press on a closing booth is no hand: no focus, no DECKS.hand, no grab, no capture
+  BOOTH.open = false; log.length = 0;
+  xf.fire('pointerdown', { pointerId: 3, clientX: at(0.3) });
+  assert.deepEqual(log, [], 'a press in the closing animation does nothing: ' + log.join(', '));
+  assert.ok(!xf.cap.has(3));
+  // the backstop: a capture lost without an up is a let-go
+  BOOTH.open = true; verdict = { act: 'hold', slot: -1 };
+  xf.fire('pointerdown', { pointerId: 4, clientX: at(0.4) });
+  log.length = 0;
+  xf.fire('lostpointercapture', { pointerId: 4 });
+  assert.ok(log.includes('fader release') && !DECKS.fader.hand && !xf._drag, 'lostpointercapture lets go: ' + log.join(', '));
+  // the band's own input events (a touch Chromium's native range, still tracking the finger): never on a closing booth
+  log.length = 0; xf._v = 400; xf.value = '900';
+  BOOTH.open = false; xf.fire('input', {});
+  assert.ok(log.length === 0 && xf._v === -1, 'no nudge after the close, and the band\'s value is repainted on the next frame: ' + log.join(', '));
+  BOOTH.open = true; xf.fire('input', {});
+  assert.deepEqual(log, ['nudge 0.9'], 'assistive tech still steps an open band');
+});
+test('the booth closing under a lane or a platter: no seek, no grab, and the close lets both go', () => {
+  const src = html.slice(html.indexOf('function wireBoothScrub(){'), html.indexOf('/* THE DECK TRANSPORT, wired.'));
+  const log = [], CV = { left: 0, top: 0, width: 400, height: 200 };
+  const cv = fakeTarget(CV);
+  const deckA = { a: { set currentTime(v){ log.push('seek ' + v.toFixed(1)); }, get currentTime(){ return 0; } } };
+  const hand = { grab(){ log.push('grab'); return true; }, move(){ log.push('scratch'); }, lift(){ log.push('lift'); }, nudge: () => true, why: () => '' };
+  const BOOTH = { open: true, _laneA: { deck: deckA, slot: 0, x: 0, y: 100, w: 400, h: 40, dur: 200 }, _laneB: null, _jogA: { cx: 80, cy: 50, r: 40 }, _jogB: null };
+  const FX = { _scrubbing: null, _seek(d, to){ log.push('press seek ' + to.toFixed(1)); }, hand(){} };
+  const ctx = { el: { boothCv: cv }, window: {}, BOOTH, FX, DECKS: { focus: 0, hand(){} }, VINYL: { for: () => hand, _cursor(){ log.push('cursor'); } },
+    clamp01: S.clamp01, performance: { now: () => 0 }, toast(){}, mediaSessionPosition: () => log.push('media') };
+  vm.createContext(ctx);
+  vm.runInContext(src + '\nwireBoothScrub();', ctx);
+  cv.fire('pointerdown', { pointerId: 1, clientX: 200, clientY: 120 });
+  cv.fire('pointermove', { pointerId: 1, clientX: 100, clientY: 120 });
+  assert.ok(log.includes('press seek 100.0') && log.includes('seek 50.0') && FX._scrubbing === deckA && cv.cap.has(1), 'lane A held on the open booth seeks: ' + log.join(', '));
+  log.length = 0;
+  BOOTH.open = false;                            // Esc: boothOut, the canvas still drawn
+  cv.fire('pointermove', { pointerId: 1, clientX: 300, clientY: 120 });
+  BOOTH.open = true; cv.rect = ZERO;             // …and a 0 px canvas
+  cv.fire('pointermove', { pointerId: 1, clientX: 300, clientY: 120 });
+  assert.deepEqual(log, [], 'no seek of the record on air from a closing or hidden booth: ' + log.join(', '));
+  cv.rect = CV;
+  BOOTH._scrubLetGo();
+  assert.ok(FX._scrubbing === null && !cv.cap.has(1) && log.includes('media'), 'the close lets the lane go: the loop re-latch freed, the capture gone');
+  log.length = 0;
+  cv.fire('pointermove', { pointerId: 1, clientX: 300, clientY: 120 });
+  assert.deepEqual(log, [], 'the gone hand\'s moves seek nothing');
+  // a platter pressed in the close animation, or on a 0 px canvas, is not grabbed (VINYL.drop() has let the record go)
+  BOOTH.open = false;
+  cv.fire('pointerdown', { pointerId: 2, clientX: 80, clientY: 50, pointerType: 'touch' });
+  cv.fire('pointermove', { pointerId: 2, clientX: 90, clientY: 50, pointerType: 'touch' });
+  BOOTH.open = true; cv.rect = ZERO;
+  cv.fire('pointerdown', { pointerId: 3, clientX: 80, clientY: 50, pointerType: 'touch' });
+  assert.deepEqual(log, [], 'no grab, no scratch: ' + log.join(', '));
+  assert.ok(!cv.cap.has(2) && !cv.cap.has(3));
+  // a platter held as the booth closes: the jog is forgotten and its capture released; the lift is VINYL.drop()'s
+  cv.rect = CV;
+  cv.fire('pointerdown', { pointerId: 4, clientX: 80, clientY: 50, pointerType: 'touch' });
+  cv.fire('pointermove', { pointerId: 4, clientX: 90, clientY: 50, pointerType: 'touch' });
+  assert.deepEqual(log, ['grab', 'scratch']);
+  log.length = 0;
+  BOOTH._scrubLetGo();
+  cv.fire('pointermove', { pointerId: 4, clientX: 100, clientY: 50, pointerType: 'touch' });
+  assert.ok(!cv.cap.has(4) && !log.includes('scratch') && !log.includes('lift') && log.includes('cursor'), log.join(', '));
+});
+test('the booth closing under a wave strip: a held scrub stops seeking, a press in the animation grabs nothing, DECKWAVE.letGo forgets the hand', () => {
+  const src = html.slice(html.indexOf('function wireDeckWave(){'), html.indexOf('const XF_REACH = 22;'));
+  const log = [], CV = { left: 0, top: 0, width: 400, height: 140 };
+  const cv = fakeTarget(CV);
+  const mk = () => ({ a: { duration: 200, _t: 50, get currentTime(){ return this._t; }, set currentTime(v){ log.push('seek'); this._t = v; } } });
+  let mode = 'scrub', clock = 0;
+  const DECKWAVE = { zoom: 0, ZOOMS: [1, 2, 4], setZoom(z){ this.zoom = z; }, _geom: { sh: 60, yB: 70, w: 400, ppsA: 50, ppsB: 50 }, stripModeOf: () => mode, toggleStripMode(){} };
+  const line = { grabLine(){ log.push('grab line'); return true; }, moveLine(){ log.push('scratch'); }, lift(){ log.push('lift'); } };
+  const BOOTH = { open: true };
+  const ctx = { el: { boothWave: cv }, BOOTH, DECKWAVE, AE: { active: 0, decks: [mk(), mk()] }, DECKS: { focus: 0, hand(){}, track: () => ({}) },
+    MIXER: { phase: 'idle', cueing: () => false, _uncue(){} }, FX: { hand(){} }, VINYL: { for: () => line },
+    performance: { now: () => (clock += 1000) }, mediaSessionPosition: () => log.push('media') };
+  vm.createContext(ctx);
+  vm.runInContext(src + '\nwireDeckWave();', ctx);
+  cv.fire('pointerdown', { pointerId: 1, clientX: 200, clientY: 30 });
+  cv.fire('pointermove', { pointerId: 1, clientX: 190, clientY: 30 });
+  assert.deepEqual(log, ['seek'], 'a scrub strip held on the open booth seeks');
+  log.length = 0;
+  BOOTH.open = false;
+  cv.fire('pointermove', { pointerId: 1, clientX: 180, clientY: 30 });
+  BOOTH.open = true; cv.rect = ZERO;
+  cv.fire('pointermove', { pointerId: 1, clientX: 3, clientY: 30 });
+  assert.deepEqual(log, [], 'no seek from a closing or hidden booth (the scrub\'s move has no y to miss): ' + log.join(', '));
+  cv.rect = CV;
+  DECKWAVE.letGo();
+  cv.fire('pointermove', { pointerId: 1, clientX: 150, clientY: 30 });
+  assert.ok(!cv.cap.has(1) && !log.includes('seek') && log.includes('media'), 'let go: the capture gone, the next move seeks nothing · ' + log.join(', '));
+  // a press in the close animation grabs nothing and keeps no pointer
+  mode = 'scratch'; log.length = 0;
+  BOOTH.open = false;
+  cv.fire('pointerdown', { pointerId: 2, clientX: 200, clientY: 30 });
+  BOOTH.open = true;
+  cv.fire('pointermove', { pointerId: 2, clientX: 180, clientY: 30 });
+  assert.deepEqual(log, [], 'a press on a closing booth grabs nothing: ' + log.join(', '));
+  assert.ok(!cv.cap.has(2));
+  // a record held on the line as the booth closes is forgotten, not lifted (VINYL.drop() is next in the close)
+  cv.fire('pointerdown', { pointerId: 3, clientX: 200, clientY: 30 });
+  assert.deepEqual(log, ['grab line']);
+  log.length = 0;
+  DECKWAVE.letGo();
+  cv.fire('pointermove', { pointerId: 3, clientX: 150, clientY: 30 });
+  assert.ok(!cv.cap.has(3), 'the capture released');
+  assert.deepEqual(log, [], 'no lift, no scratch after the let-go: ' + log.join(', '));
+});
+test('BOOTH.toggle(false): the three let-gos come before the panel hides, and a blend left held is said', () => {
+  const b0 = html.indexOf('const BOOTH = {'), t0 = html.indexOf('  toggle(on){', b0), t1 = html.indexOf('\n  keyRGB(tr){', t0);
+  const log = [], toasts = [];
+  const cls = name => ({ add: c => log.push(name + ' +' + c), remove: c => log.push(name + ' -' + c), toggle(){} });
+  const el = { booth: { classList: cls('booth') }, chipBooth: { classList: cls('chip') } };
+  const DECKWAVE = { letGo: () => log.push('wave let-go'), _tiles: { clear(){} } };
+  const VINYL = { drop: () => log.push('vinyl drop'), ejectSong(){}, songMode: () => false, install(){} };
+  const T = (s, o) => s.replace(/\{(\w+)\}/g, (m, k) => o[k]);
+  const make = new Function('el', 'STAGE', 'DECKWAVE', 'VINYL', 'IOS_GRAPH', 'DECKROUTE', 'toast', 'T', 'DECKS', 'clamp01', 'document', 'setTimeout', 'clearTimeout',
+    'return {' + html.slice(t0, t1) + '};');
+  const run = verdict => {
+    log.length = 0; toasts.length = 0;
+    const B = make(el, { desk: false }, DECKWAVE, VINYL, false, {}, m => toasts.push(m), T, { fader: { x: 0.42 } }, S.clamp01,
+      { body: { classList: { toggle(){} } } }, () => 0, () => {});
+    Object.assign(B, { open: true, _fxWired: true, releaseCues: () => log.push('cues'),
+      _xfLetGo: () => { log.push('fader let-go'); return verdict; }, _scrubLetGo: () => log.push('scrub let-go') });
+    B.toggle(false);
+    return B;
+  };
+  const B = run({ act: 'hold', slot: -1 });
+  const hide = log.indexOf('booth -open');
+  assert.ok(hide > 0 && !B.open, log.join(', '));
+  for (const g of ['fader let-go', 'scrub let-go', 'wave let-go'])
+    assert.ok(log.indexOf(g) >= 0 && log.indexOf(g) < hide, g + ' before the panel hides: ' + log.join(', '));
+  assert.ok(log.indexOf('cues') > hide && log.indexOf('vinyl drop') > log.indexOf('cues'), 'the close\'s own steps keep their place');
+  assert.equal(toasts.length, 1, 'a held blend is said');
+  assert.ok(toasts[0].startsWith('Booth closed with the fader held at 42% to B'), toasts[0]);
+  for (const act of ['commit', 'none', 'abort']){ run({ act, slot: 1 }); assert.equal(toasts.length, 0, act + ' says nothing'); }
+});
 test('i18n: the VINYL and SCRATCH bank tooltips are keys in every pack', () => {
   const S1 = "Scratch — baby, chirp, transform, stab, flare, crab: the strokes, on the beat; CUT holds the fader's cut curve, FINE halves the hand";
   const V1 = 'Vinyl — scratch the platter, brake, backspin, reverse; slip or hold; QUANT lands a let-go record on the beat';
