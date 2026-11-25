@@ -25485,6 +25485,13 @@ const MIXER = {
   },
 
   cancel(reason){
+    /* A RUNNING SEAM'S PLAN IS ALREADY MADE. MIX off, a grid nudge, a fix
+       saved, a set loaded, repeat-one — the planning controls — used to tear
+       it down mid-blend: the record going out cut in 30 ms and the incoming's
+       tempo snapped at full level. They let it land instead (update keeps
+       running it), and the next arm() plans with the new grid, fix or set.
+       A hand's parked blend ('manual') still hands over (xfaderCancelMode). */
+    if (this.phase === 'running' && XFADER_STEP_ASIDE.indexOf(reason) >= 0) return;
     this._stopSampler();
     if (this._fireT){ clearInterval(this._fireT); this._fireT = null; }
     this._fireAt = null;
@@ -25540,14 +25547,26 @@ const MIXER = {
       }, 80);
     }
     this._homeDrop();                                  // the retune below writes every rate
+    /* …except the record a torn-down blend leaves ON AIR: it walks home
+       (_homeStart), as finish()'s does, its pitch mode the blend's until it
+       lands. The blend rides vinyl at 1×, so the retune's step to its own
+       tempo was a ~25-cent pitch step at full level. Only a record actually
+       heard walks: one a stop or the mic has paused is simply retuned (a
+       walk on a paused deck was carried by the next SPEED tap or platter
+       touch as its pitch, and the song played on flat under KEY LOCK). */
+    const w = AE.decks && AE.decks[AE.active];
+    const walk = blending && mode === 'home' && w && !w.a.paused && !w.a.ended ? w : null;
     if (AE.decks) AE.decks.forEach((d, i) => {
       // guarded by equality: a 'manual' cancel runs on EVERY track change, and
       // a rate written to a playing element re-seats its resampler even when
       // the value is the one it already has — nothing here may touch a deck
       // that is already where it should be
       const s = DECKS.slots[i], r = deckRate(SPEED.rate * DECKS.pitch(i));
-      try { if (d.a.playbackRate !== r) d.a.playbackRate = r; } catch (e){}
-      setPitchLock(d.a, keyLockFor(SPEED.keyLock, SPEED.rate, s.synced, s.pitch));   // (already equality-guarded; the one rule, SPEED.apply's — a carried ratio is synced, so a hand-mode cancel keeps the blend's pitch mode)
+      if (d === walk) this._homeStart(d, r);
+      else {
+        try { if (d.a.playbackRate !== r) d.a.playbackRate = r; } catch (e){}
+        setPitchLock(d.a, keyLockFor(SPEED.keyLock, SPEED.rate, s.synced, s.pitch));   // (already equality-guarded; the one rule, SPEED.apply's — a carried ratio is synced, so a hand-mode cancel keeps the blend's pitch mode)
+      }
       if (d.shelf && d.shelf.gain.value !== 0) DECKS.gainWrite(d.shelf.gain, 0, 0.006);
       /* kill any scheduled crossfade ramp and settle each deck: the surviving
          (active) deck back to full, a hand's deck too (its level is the
@@ -25569,7 +25588,7 @@ const MIXER = {
   },
 
   update(now, dt){
-    if (!this.on){ return; }
+    this._homeTick();                                  // the incoming record of the last seam, on its way home (first: MIX off, a lost graph and a torn-down blend's own walk still land it)
     // The mixer only OWNS a transition where the WebAudio graph can actually
     // carry the blend — i.e. NOT iOS, where playback is element-direct and the
     // OS locks element volume, so a crossfade is impossible and a cross-deck
@@ -25578,7 +25597,8 @@ const MIXER = {
     // to the same-element advance in playIndex (the stayPut path), which keeps a
     // pocketed phone playing. This is exactly what lets auto-mix default ON.
     if (!AE.graphLive){ if (this.phase !== 'idle') this.cancel('direct'); return; }
-    this._homeTick();                                  // the incoming record of the last seam, on its way home
+    // MIX off arms nothing — but a seam in flight lands (run, below): finish() is reached only through run()
+    if (!this.on && this.phase !== 'running' && this.phase !== 'manual') return;
     /* …nor while an iPhone's hand-back is in flight: the on-air seat is about
        to pass to a direct twin, and a seam armed or fired now would load and
        start the deck that hand-back has just emptied — the incoming record
@@ -25606,8 +25626,9 @@ const MIXER = {
       if (this.phase === 'idle') return;
     }
     if (!player.playing || AE.mic.on || player.repeat === 'one'){
-      // a stop tears a seam down; repeat-one only steps the mixer aside (a hand's parked blend stands)
+      // a stop tears a seam down; repeat-one only steps the mixer aside (a hand's parked blend stands, a running seam lands — and nothing is armed after it)
       if (this.phase !== 'idle') this.cancel(player.playing && !AE.mic.on ? 'repeat' : 'stopped');
+      if (this.phase === 'running') this.run(now);
       return;
     }
     const d = activeDeck();
@@ -26310,7 +26331,7 @@ const MIXER = {
          SPEED.apply gave it — dropping its lock here flipped a synced record
          from stretched to resampled at the seam's first sample, at full level. */
       const g = glideRates(p.bpmA, p.bpmB, 0), k = seamPitchCarry(this._pA, 0);
-      this._seamLocks();
+      this._seamLocks(od, nd, true);                 // B's pitch mode before its rate and its play(): it resamples from its first sample
       od.a.playbackRate = this._lastRateA = deckRate(g.rateA * k * SPEED.rate);
       nd.a.playbackRate = this._lastRateB = deckRate(g.rateB * k * SPEED.rate);
       if (nd.shelf) nd.shelf.gain.value = BEATMIX_BASS_DUCK;   // one-bass rule: B ducked in
@@ -26656,7 +26677,8 @@ const MIXER = {
      add finer reads whenever the main thread has room between frames; this is
      the floor that still holds when it has none. */
   preFrame(now){
-    if (!this.on || !AE.graphLive || document.hidden) return;
+    if (!AE.graphLive || document.hidden) return;
+    if (!this.on && this.phase !== 'running' && this.phase !== 'manual') return;   // MIX off: a seam in flight still lands (update), on fresh reads
     if (this.phase === 'armed' && this._fireAt != null && this.plan && this.plan.type === 'beatmix'){
       const d = activeDeck();
       if (d && player.playing && d.a.currentTime >= this._fireAt) this.fire(now);
@@ -26793,11 +26815,17 @@ const MIXER = {
     if (!d || !d.a) return;
     const from = d.a.playbackRate || 1, secs = seamHomeSecs(from, to);
     if (!(secs > 0)){ const r = deckRate(to); try { if (d.a.playbackRate !== r) d.a.playbackRate = r; } catch (e){} this._homeLock(d); return; }
-    this._home = { d, from, to, t0: performance.now(), secs, speed: SPEED.rate || 1 };   // (speed: what the rates were composed with — _homeDrop reads it, since a speed tap has already moved SPEED.rate by the time it runs)
+    this._home = { d, a: d.a, src: d.a.src, from, to, t0: performance.now(), secs, speed: SPEED.rate || 1 };   // (speed: what the rates were composed with — _homeDrop reads it, since a speed tap has already moved SPEED.rate by the time it runs; a, src: the record it walks — see _homeVoid)
   },
+  /* a walk whose deck has since been given a new element (an AirPlay rebuild)
+     or a new record (a skip onto it) is void: what it would write — its rate,
+     its landing's `to`, a ratio carried from it — is the old record's, and the
+     new one's loader has already set its own */
+  _homeVoid(h){ return h.d.a !== h.a || h.a.src !== h.src; },
   _homeTick(){
     const h = this._home;
     if (!h) return;
+    if (this._homeVoid(h)){ this._home = null; return; }
     const u = (performance.now() - h.t0) / (h.secs * 1000);
     try { h.d.a.playbackRate = deckRate(seamHomeRate(h.from, h.to, u)); } catch (e){}   // (through the one door: an iPhone's graph holds 1×, and the glide is a step to it)
     if (u >= 1){ this._home = null; this._homeLock(h.d); }
@@ -26815,7 +26843,18 @@ const MIXER = {
     const h = this._home;
     if (!h || (d && h.d !== d)) return;
     this._home = null;
+    if (this._homeVoid(h)) return;                     // a new element or a new record: nothing of the old walk is written (the fresh element's 1.0 was carried as 1/speed)
     const i = AE.decks ? AE.decks.indexOf(h.d) : -1;
+    /* …and a record nobody hears — paused (a stop during the walk), or no
+       longer on air (NEXT out of a blend retires it) — is simply put at its own
+       tempo: a ratio carried from it outlived the walk as a synced pitch, the
+       rest of the song ~20 cents flat on the resampler under KEY LOCK */
+    if (h.d.a.paused || !AE.decks || h.d !== AE.decks[AE.active]){
+      const r = deckRate(h.to);
+      try { if (h.d.a.playbackRate !== r) h.d.a.playbackRate = r; } catch (e){}
+      this._homeLock(h.d);
+      return;
+    }
     if (i >= 0 && typeof DECKS !== 'undefined') DECKS.carry(i, (h.d.a.playbackRate || h.to) / (h.speed || 1));   // the ratio to the speed the walk was composed with, not to one a tap just set (that swallowed the tap: 1.25 × 0.794 = the old rate)
     this._homeLock(h.d);
   },
@@ -26831,11 +26870,15 @@ const MIXER = {
      instead of the rates the seam owns — a lock dropped for the 1× vinyl ride
      would otherwise stay off when the speed left 1×, and the incoming came to
      full level a major third sharp. setPitchLock is equality-guarded. */
-  _seamLocks(){
-    const p = this.plan, od = this.outDeck, nd = AE.decks && AE.decks[AE.active];
+  /* (fire() names its decks: outDeck and AE.active still describe the seam
+     before it there, so a bare call found no seam and wrote nothing, and every
+     uncued 1× blend rode the stretcher — 15 ms of flam. `incomingOnly`: fire
+     writes B's lock alone, the record on air is not touched.) */
+  _seamLocks(od = this.outDeck, nd = AE.decks && AE.decks[AE.active], incomingOnly = false){
+    const p = this.plan;
     if (!p || !od || !nd || p.type !== 'beatmix') return;
     const i = AE.decks.indexOf(od), s = i >= 0 && typeof DECKS !== 'undefined' ? DECKS.slots[i] : null;
-    setPitchLock(od.a, keyLockFor(SPEED.keyLock, SPEED.rate, s && s.synced, s && s.pitch));
+    if (!incomingOnly) setPitchLock(od.a, keyLockFor(SPEED.keyLock, SPEED.rate, s && s.synced, s && s.pitch));
     setPitchLock(nd.a, keyLockFor(SPEED.keyLock, SPEED.rate, true, glideRates(p.bpmA, p.bpmB, 0).rateB * seamPitchCarry(this._pA, 0)));
   },
   _applyRates(f){
@@ -27186,7 +27229,9 @@ el.boothClose.addEventListener('click', () => {
   if (bp) bp.addEventListener('click', () => STAGE.boothPop());
   window.addEventListener('resize', () => { if (STAGE.desk) STAGE.deskFit(); }); }
 
-/* the tuner reads the pair the mixer has armed (or the next in order) */
+/* the tuner reads the pair the mixer has armed (or the next in order) — ARMED
+   only: once a seam runs, `next` and `plan` still name the record that has just
+   taken the air, so the tuner read (and Save fix keyed) 'beta → beta' */
 const MIXTUNE = { offsetBeats: 0 };
 function conMixPair(){
   const A = player.tracks[player.cur];
@@ -27194,7 +27239,7 @@ function conMixPair(){
   let B = null;
   const hs = (typeof DECKS !== 'undefined' && AE.decks) ? DECKS.slots[1 - AE.active] : null;
   if (hs && hs.owner === 'hand' && player.tracks[hs.trackIdx]) B = player.tracks[hs.trackIdx];   // what is physically on the other deck
-  else if (MIXER.next !== -1 && player.tracks[MIXER.next]) B = player.tracks[MIXER.next];
+  else if (MIXER.phase === 'armed' && MIXER.next !== -1 && player.tracks[MIXER.next]) B = player.tracks[MIXER.next];
   else if (player._committedNext != null) B = player.tracks[player._committedNext];
   else if (player.cur < player.tracks.length - 1) B = player.tracks[player.cur + 1];
   return B ? { A, B } : null;
@@ -27206,7 +27251,7 @@ function conSyncMixTuner(){
   box.hidden = !pair;
   if (!pair) return;
   const { A, B } = pair;
-  const plan = (MIXER.plan && MIXER.next !== -1) ? MIXER.plan
+  const plan = (MIXER.phase === 'armed' && MIXER.plan && MIXER.next !== -1) ? MIXER.plan
     : planTransition(Object.assign({}, A, { mix: mixOf(A) }),
                      Object.assign({}, B, { mix: mixOf(B) }),
                      { override: MIXFIX.pairOverride(A, B),

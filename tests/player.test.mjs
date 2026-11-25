@@ -656,9 +656,10 @@ test('the record on air never moves: A holds, B is matched to it throughout, and
   // the landing writes the one key-lock rule's pitch mode (at 1× inaudible; switched on at a rate still 3 % off it was a half-semitone step)
   assert.match(html, /if \(u >= 1\)\{ this\._home = null; this\._homeLock\(h\.d\); \}/, '_homeTick lands');
   // the way home ends WHERE IT IS: the rate as it stands becomes a carried ratio (synced by it), never a step of the gap left
-  assert.match(html, /_homeDrop\(d\)\{[\s\S]{0,400}DECKS\.carry\(i, \(h\.d\.a\.playbackRate \|\| h\.to\) \/ \(h\.speed \|\| 1\)\);[^\n]*\n\s*this\._homeLock\(h\.d\);/, '_homeDrop carries the ratio to the speed the walk was composed with');
-  assert.match(html, /this\._home = \{ d, from, to, t0: performance\.now\(\), secs, speed: SPEED\.rate \|\| 1 \};/, 'the walk remembers its speed (a tap has moved SPEED.rate by the time the drop runs: dividing by the new speed swallowed the tap)');
-  assert.ok(!/_homeDrop\(d\)\{[\s\S]{0,600}playbackRate = /.test(html), '_homeDrop writes no rate');
+  assert.match(html, /_homeDrop\(d\)\{[\s\S]{0,1200}DECKS\.carry\(i, \(h\.d\.a\.playbackRate \|\| h\.to\) \/ \(h\.speed \|\| 1\)\);[^\n]*\n\s*this\._homeLock\(h\.d\);/, '_homeDrop carries the ratio to the speed the walk was composed with');
+  assert.match(html, /this\._home = \{ d, a: d\.a, src: d\.a\.src, from, to, t0: performance\.now\(\), secs, speed: SPEED\.rate \|\| 1 \};/, 'the walk remembers its speed (a tap has moved SPEED.rate by the time the drop runs: dividing by the new speed swallowed the tap)');
+  // (it writes a rate only to a record nobody hears — paused, or retired from the air — which is simply put at its own tempo: mixerRig below)
+  assert.match(html, /_homeDrop\(d\)\{[\s\S]{0,900}if \(h\.d\.a\.paused \|\| !AE\.decks \|\| h\.d !== AE\.decks\[AE\.active\]\)\{\s*const r = deckRate\(h\.to\);\s*try \{ if \(h\.d\.a\.playbackRate !== r\) h\.d\.a\.playbackRate = r; \} catch \(e\)\{\}\s*this\._homeLock\(h\.d\);\s*return;\s*\}\s*if \(i >= 0/, '_homeDrop writes no rate to the record on air');
   assert.match(html, /carry\(i, ratio\)\{[\s\S]{0,300}s\.pitch = r; s\.synced = Math\.abs\(r - 1\) > 1e-6;/, 'DECKS.carry: the ratio is a sync');
   assert.match(html, /DECKS\.carry\(i, r \/ \(SPEED\.rate \|\| 1\)\);/, 'the hand-mode cancel carries the same way');
   assert.match(html, /this\._homeLock\(d\); return; \}/, 'a way home of no length');
@@ -678,6 +679,148 @@ test('the record on air never moves: A holds, B is matched to it throughout, and
   assert.match(html, /k = seamPitchCarry\(this\._pA, 0\);\s*\/\/ the on-air record holds its own pitch too/, '_applyRates');
 });
 
+/* THE MIXER, RUN. fire, cancel, update, run, finish, the way home and
+   _seamLocks straight from the page's MIXER, against stand-in elements that
+   log every rate, pitch-mode and play() in order — what the pins above can only
+   say about the source, this says about what happens. The planner's own work
+   (arm), the cue, the warm and the sampler's timer are stood down. */
+function mixerRig(o){
+  o = o || {};
+  const src = html.slice(html.indexOf('const MIXER = {') + 'const MIXER = '.length, html.indexOf('\n/* hidden tabs get no rAF'));
+  const setPitchLock = new Function('return ' + html.match(/function setPitchLock\(a, on\)\{[\s\S]*?\n\}/)[0])();
+  const median = new Function('return ' + html.match(/function median\(arr\)\{[\s\S]*?\n\}/)[0])();
+  const clock = { ms: 0 }, log = [];
+  const param = v => ({ value: v, cancelScheduledValues(){}, setValueAtTime(x){ this.value = x; }, linearRampToValueAtTime(){}, setValueCurveAtTime(){} });
+  const el = (name, t) => {
+    const a = { name, paused: false, ended: false, currentTime: t, duration: 300, readyState: 4, src: 'http://x/' + name + '.mp3', _r: 1, _pp: true };
+    Object.defineProperty(a, 'playbackRate', { get(){ return this._r; }, set(v){ this._r = v; log.push(['rate', name, v]); } });
+    Object.defineProperty(a, 'preservesPitch', { get(){ return this._pp; }, set(v){ this._pp = v; log.push(['pp', name, v]); } });
+    a.play = () => { a.paused = false; log.push(['play', name]); return Promise.resolve(); };
+    a.pause = () => { a.paused = true; };
+    return a;
+  };
+  const deck = (name, t) => ({ a: el(name, t), gain: { gain: param(1) }, shelf: { gain: param(0) }, norm: 1 });
+  const slot = () => ({ owner: 'free', trackIdx: -1, pitch: 1, synced: false, cue: 0 });
+  const AE = { decks: [deck('A', 99.9), deck('B', 0)], active: 0, graphLive: true, ctx: { currentTime: 10 }, mic: { on: false }, xfading: false };
+  AE.decks[1].a.paused = true;
+  const tracks = [{ title: 'alpha' }, { title: 'beta' }, { title: 'gamma' }];
+  const player = { tracks, cur: 0, playing: true, repeat: 'off', commitMix(i){ this.cur = i; }, hasNext(){ return true; } };
+  const DECKS = { slots: [slot(), slot()], fader: { hand: false, x: 0 }, focus: -1,
+    pitch(i){ const s = this.slots[i]; return s && s.pitch > 0 ? s.pitch : 1; },
+    carry(i, r){ const s = this.slots[i]; s.pitch = r; s.synced = Math.abs(r - 1) > 1e-6; },
+    settle(){ this.fader.x = AE.active; }, autoStart(){}, setFader(x){ this.fader.x = x; }, gainWrite(p, v){ if (p && v != null) p.value = v; } };   // (the handle: at the on-air end once settled, as the booth's)
+  const SPEED = { rate: o.speed || 1, keyLock: true };
+  const env = { AE, DECKS, SPEED, player, setPitchLock, median, deckRate: r => r, performance: { now: () => clock.ms },
+    window: {}, document: { hidden: false }, IS_IOS: false, BEATMIX_BASS_DUCK: -14, PI: Math.PI, el: {},
+    activeDeck: () => AE.decks[AE.active], normLin: () => 1, seamStreamReady: () => true, ratesHeld: () => false,
+    syncMixHud(){}, applyVolume(){}, toast(){}, T: s => s, escapeHTML: s => s, PERSIST: { poke(){} },
+    setInterval: () => 1, clearInterval(){}, setTimeout: () => 1, clearTimeout(){} };
+  for (const k of ['keyLockFor', 'glideRates', 'seamPitchCarry', 'seamHomeSecs', 'seamHomeRate', 'xfaderCancelMode', 'XFADER_STEP_ASIDE',
+    'clockReset', 'makeMediaClock', 'SEAM_CUE_LAT', 'clamp01', 'seamEntry', 'seamLeadFor', 'seamDeferBar', 'xfadeCurve', 'seamOutHold',
+    'xfaderPosFromSeam', 'xfaderHeld', 'seamPhaseTrim', 'seamPhaseErr', 'seamNudge', 'MIX_STYLES', 'MIX_STYLE_ORDER', 'styleExitBase']) env[k] = S[k];
+  const M = new Function(...Object.keys(env), 'return ' + src + ';')(...Object.values(env));
+  let arms = 0;
+  Object.assign(M, { arm(){ arms++; }, _uncue(){}, _cueHolds: () => false, _cueStop(){}, _warmB(){}, _clearPreloadListener(){}, _armSampler(){} });
+  const plan = Object.assign({ type: 'beatmix', bpmA: 124, bpmB: 126, beats: 16, seconds: 7.7, startA: 100, startB: 0.5 }, o.plan);
+  // armed onto beta, A at its bar line: fire() is the next thing that happens
+  const arm = () => { M.plan = plan; M.next = 1; M.phase = 'armed'; };
+  // the seam's audio clock moved on to f, and a frame ran
+  const at = f => { AE.ctx.currentTime = M.audioT0 + f * M.overlap; clock.ms += 16; M.update(clock.ms / 1000, 0.016); };
+  return { M, AE, DECKS, SPEED, player, log, clock, arm, at, el, A: AE.decks[0], B: AE.decks[1], arms: () => arms };
+}
+test('fire(): the uncued 1× blend rides the resampler — B\'s lock written before its rate and its play(), the record on air never written', () => {
+  const r = mixerRig(); r.arm(); r.M.fire(0);
+  assert.equal(r.M.phase, 'running');
+  const iPP = r.log.findIndex(e => e[0] === 'pp' && e[1] === 'B'), iRate = r.log.findIndex(e => e[0] === 'rate' && e[1] === 'B'), iPlay = r.log.findIndex(e => e[0] === 'play' && e[1] === 'B');
+  assert.ok(iPP >= 0 && r.log[iPP][2] === false, 'B resampled (the bare call wrote nothing: B rode the stretcher, 15 ms of flam)');
+  assert.ok(iPP < iRate && iRate < iPlay, 'lock, then rate, then play(): B resamples from its first sample · ' + JSON.stringify(r.log));
+  assert.ok(!r.log.some(e => e[0] === 'pp' && e[1] === 'A'), 'the record on air keeps its pitch mode');
+  assert.ok(Math.abs(r.B.a.playbackRate - 124 / 126) < 1e-9 && r.A.a.playbackRate === 1);
+  // SPEED.apply's bare call is valid mid-seam: both decks, for the speed as it stands
+  r.SPEED.rate = 1.25; r.M._seamLocks();
+  assert.ok(r.B.a.preservesPitch === true && r.A.a.preservesPitch === true, 'at 1.25× the lock comes back on the incoming');
+  // the stretcher stays on where vinyl would be a step: off the listener's 1×, or past SYNC_VINYL_MAX
+  for (const [o, why] of [[{ speed: 1.25 }, '1.25×'], [{ plan: { bpmA: 128, bpmB: 120 } }, '120 → 128']]){
+    const q = mixerRig(o); q.arm(); q.M.fire(0);
+    assert.ok(q.B.a.preservesPitch === true && !q.log.some(e => e[0] === 'pp' && e[1] === 'A'), why + ': B keeps the lock, A untouched');
+  }
+});
+test('a running seam outlives the planning controls: nothing written, and MIX off or repeat-one run it to its end and arm nothing after', () => {
+  for (const reason of S.XFADER_STEP_ASIDE){
+    const r = mixerRig(); r.arm(); r.M.fire(0); r.at(0.3);
+    const n = r.log.length, gA = r.A.gain.gain.value, gB = r.B.gain.gain.value, rB = r.B.a.playbackRate;
+    r.M.cancel(reason);
+    assert.equal(r.M.phase, 'running', reason + ': the seam runs on (it used to cut A in 30 ms and snap B\'s tempo at full level)');
+    assert.ok(r.log.length === n && r.A.gain.gain.value === gA && r.B.gain.gain.value === gB && r.B.a.playbackRate === rB && !r.A.a.paused, reason + ': nothing written');
+  }
+  // the control case: with MIX on the rig does arm once the seam has landed (B is under ninety seconds from its end)
+  const ctl = mixerRig(); ctl.B.a.duration = 60; ctl.arm(); ctl.M.fire(0); ctl.at(0.5); ctl.at(1.001);
+  assert.equal(ctl.M.phase, 'idle'); ctl.M.update(1, 0.016); assert.ok(ctl.arms() > 0, 'the rig sees an arm');
+  for (const act of ['off', 'repeat']){
+    const r = mixerRig(); r.B.a.duration = 60; r.arm(); r.M.fire(0); r.at(0.3);
+    if (act === 'off') r.M.setOn(false); else r.player.repeat = 'one';
+    r.at(0.6); assert.equal(r.M.phase, 'running', act + ': still running');
+    r.at(1.001); assert.equal(r.M.phase, 'idle', act + ': landed by its own clock (finish)');
+    assert.ok(r.M._home && r.M._home.d === r.B, act + ': B on its way home');
+    for (let k = 0; k < 400 && r.M._home; k++){ r.clock.ms += 16; r.M.update(r.clock.ms / 1000, 0.016); }
+    assert.ok(!r.M._home && Math.abs(r.B.a.playbackRate - 1) < 1e-9 && r.B.a.preservesPitch === true, act + ': the walk home lands (MIX off froze it part-way)');
+    assert.equal(r.arms(), 0, act + ': nothing armed after it');
+  }
+});
+test('a torn-down blend: a lost graph and a stop still end it; the record left on air walks home, a paused one is retuned at once', () => {
+  // 'direct' (the graph gone) and 'route' tear it down — and B, heard, walks home under half a cent a frame, its lock only at the landing
+  for (const how of ['direct', 'route']){
+    const r = mixerRig(); r.arm(); r.M.fire(0); r.at(0.3);
+    if (how === 'direct'){ r.AE.graphLive = false; r.M.update(r.clock.ms / 1000, 0.016); } else r.M.cancel('route');
+    assert.equal(r.M.phase, 'idle', how + ' tears it down');
+    assert.ok(r.M._home && r.M._home.d === r.B && r.B.a.playbackRate < 0.99, how + ': no snap to its own tempo (~25 cents at full level)');
+    let prev = r.B.a.playbackRate, worst = 0;
+    for (let k = 0; k < 400 && r.M._home; k++){
+      assert.equal(r.B.a.preservesPitch, false, how + ': the blend\'s pitch mode until it lands');
+      r.clock.ms += 16; r.M.update(r.clock.ms / 1000, 0.016);
+      worst = Math.max(worst, Math.abs(1200 * Math.log2(r.B.a.playbackRate / prev))); prev = r.B.a.playbackRate;
+    }
+    assert.ok(!r.M._home && Math.abs(r.B.a.playbackRate - 1) < 1e-9 && r.B.a.preservesPitch === true && worst < 0.5, how + ': landed, locked · worst ' + worst.toFixed(3) + ' cents a frame');
+  }
+  // a stop: player.pause() has paused the record on air before update() sees it — retuned at once, nothing to walk
+  const r = mixerRig(); r.arm(); r.M.fire(0); r.at(0.3);
+  r.player.playing = false; r.B.a.pause();
+  r.M.update(r.clock.ms / 1000, 0.016);
+  assert.equal(r.M.phase, 'idle', 'a stop tears it down');
+  assert.ok(r.M._home == null && r.B.a.playbackRate === 1 && r.B.a.preservesPitch === true, 'a paused B is at its own tempo, locked, with no walk to outlive the stop');
+});
+test('the way home is void once its record is not the one heard: paused or retired, rebuilt, or replaced', () => {
+  const walking = () => { const r = mixerRig(); r.arm(); r.M.fire(0); r.at(0.5); r.at(1.001); assert.ok(r.M._home && r.M._home.d === r.B); return r; };
+  // the on-air record, still walking, taken by a writer (a SPEED tap): the ratio it stands at is carried (no step)
+  { const r = walking(), rate = r.B.a.playbackRate; r.M._homeDrop();
+    assert.ok(Math.abs(r.DECKS.slots[1].pitch - rate) < 1e-12 && r.DECKS.slots[1].synced && r.B.a.playbackRate === rate, 'on air: carried where it is'); }
+  // paused mid-walk (a stop), then a SPEED tap or a platter touch: put at its own tempo, nothing carried (the song played on ~20 cents flat under KEY LOCK)
+  { const r = walking(); r.B.a.pause(); r.M._homeDrop(r.B);
+    assert.ok(r.DECKS.slots[1].pitch === 1 && r.DECKS.slots[1].synced === false && r.B.a.playbackRate === 1 && r.B.a.preservesPitch === true, 'paused: home, locked, not synced'); }
+  // retired from the air (NEXT out of a blend: B fades on the other deck's start)
+  { const r = walking(); r.AE.active = 0; r.M._homeDrop();
+    assert.ok(r.DECKS.slots[1].pitch === 1 && r.DECKS.slots[1].synced === false && r.B.a.playbackRate === 1, 'retired: home, not synced'); }
+  // the deck's element rebuilt (AirPlay's setDirect, then SPEED.apply at 1.25×): the fresh element's 1.0 is not a ratio to carry
+  { const r = walking(); r.M._home.to = 0.97;            // (a target the fresh element does not have, so a write shows)
+    r.B.a = r.el('B2', 0); r.B.a.paused = true; r.B.a.src = ''; r.SPEED.rate = 1.25; r.M._homeDrop();
+    assert.ok(r.DECKS.slots[1].pitch === 1 && r.DECKS.slots[1].synced === false && !r.log.some(e => e[1] === 'B2'), 'rebuilt: nothing carried (it was 1/1.25, synced), nothing written to the new element'); }
+  // a new record loaded onto the walking deck (its loader writes its own rate): the walk neither glides it nor lands the old record's rate on it
+  { const r = walking(); r.M._home.to = 0.97;            // the old record's own tempo (a hand's SYNC it carried), not the new one's
+    r.B.a.src = 'http://x/gamma.mp3'; r.B.a.playbackRate = 1; r.B.a.preservesPitch = true; r.DECKS.slots[1].pitch = 1;
+    const n = r.log.length;
+    for (let k = 0; k < 400; k++){ r.clock.ms += 16; r.M.update(r.clock.ms / 1000, 0.016); }
+    assert.ok(r.M._home == null && r.B.a.playbackRate === 1 && r.log.length === n, 'replaced: nothing written to the new record · ' + JSON.stringify(r.log.slice(n, n + 3))); }
+});
+test('the mix tuner names the pair ahead: a running seam\'s next is the record that has just taken the air', () => {
+  const src = html.match(/function conMixPair\(\)\{[\s\S]*?\n\}/)[0];
+  const tracks = [{ title: 'alpha' }, { title: 'beta' }, { title: 'gamma' }];
+  const run = (phase, cur) => new Function('player', 'MIXER', 'AE', 'DECKS', 'return (' + src + ')();')(
+    { tracks, cur, _committedNext: null }, { phase, next: 1 }, { decks: [{}, {}], active: 1 }, { slots: [{ owner: 'free' }, { owner: 'free' }] });
+  assert.equal(run('armed', 0).B.title, 'beta', 'armed: the plan\'s record');
+  const p = run('running', 1);
+  assert.ok(p.A.title === 'beta' && p.B.title === 'gamma', 'running: beta → gamma, never beta → beta (Save fix keyed the record to itself)');
+  assert.match(html, /const plan = \(MIXER\.phase === 'armed' && MIXER\.plan && MIXER\.next !== -1\) \? MIXER\.plan/, 'the tuner reads the plan only while armed');
+});
 test('drift trim is proportional, clamped, and signed right', () => {
   assert.ok(S.driftTrim(0.01) > 0, 'behind → speed up');
   assert.ok(S.driftTrim(-0.01) < 0, 'ahead → slow down');
@@ -5326,8 +5469,11 @@ test('the tempo gates are one number: SYNC refuses beyond it, the vinyl ride is 
   // …and every writer of a deck's pitch mode goes through it (two that disagreed flipped the record on air at a seam's first sample)
   assert.match(html, /setPitchLock\(d\.a, keyLockFor\(this\.keyLock, this\.rate, s && s\.synced, s && s\.pitch\)\);/, 'SPEED.apply');
   assert.match(html, /setPitchLock\(nd\.a, keyLockFor\(SPEED\.keyLock, SPEED\.rate, sl && sl\.synced, sl && sl\.pitch\)\);\s*return true;/, '_seat');
-  assert.match(html, /const g = glideRates\(p\.bpmA, p\.bpmB, 0\), k = seamPitchCarry\(this\._pA, 0\);\s*this\._seamLocks\(\);\s*od\.a\.playbackRate = this\._lastRateA/, 'fire(): the blend\'s pitch modes (_seamLocks), no rate of the record on air touched');
-  assert.match(html, /_seamLocks\(\)\{[\s\S]{0,700}setPitchLock\(od\.a, keyLockFor\(SPEED\.keyLock, SPEED\.rate, s && s\.synced, s && s\.pitch\)\);\s*setPitchLock\(nd\.a, keyLockFor\(SPEED\.keyLock, SPEED\.rate, true, glideRates\(p\.bpmA, p\.bpmB, 0\)\.rateB \* seamPitchCarry\(this\._pA, 0\)\)\);/, '_seamLocks: the record on air by its slot, the incoming for its ratio');
+  assert.match(html, /const g = glideRates\(p\.bpmA, p\.bpmB, 0\), k = seamPitchCarry\(this\._pA, 0\);\s*this\._seamLocks\(od, nd, true\);[^\n]*\n\s*od\.a\.playbackRate = this\._lastRateA/, 'fire(): B\'s pitch mode (_seamLocks, its decks named), before any rate; no rate of the record on air touched');
+  // (a bare call in fire() reads outDeck and AE.active before they describe the new seam: it wrote nothing, and every uncued 1× blend rode the stretcher)
+  { const fire = html.slice(html.indexOf('  fire(now){'), html.indexOf('  _refused(od, nd){'));
+    assert.ok(fire.length > 1000 && !fire.includes('this._seamLocks();'), 'fire() never calls _seamLocks bare'); }
+  assert.match(html, /_seamLocks\(od = this\.outDeck, nd = AE\.decks && AE\.decks\[AE\.active\], incomingOnly = false\)\{[\s\S]{0,700}if \(!incomingOnly\) setPitchLock\(od\.a, keyLockFor\(SPEED\.keyLock, SPEED\.rate, s && s\.synced, s && s\.pitch\)\);\s*setPitchLock\(nd\.a, keyLockFor\(SPEED\.keyLock, SPEED\.rate, true, glideRates\(p\.bpmA, p\.bpmB, 0\)\.rateB \* seamPitchCarry\(this\._pA, 0\)\)\);/, '_seamLocks: the record on air by its slot, the incoming for its ratio');
   // a speed or key-lock tap while a seam runs: the seam owns the rates, the pitch modes follow the new speed (a lock dropped for the 1× vinyl ride stayed off at 1.25×: a major third sharp)
   assert.match(html, /if \(seam\) MIXER\._seamLocks\(\);\s*if \(AE\.decks && !seam\) AE\.decks\.forEach/, 'SPEED.apply mid-seam');
   // the cancel's retune is the plain rule (a hand-mode cancel's carried ratio is synced, so the blend's pitch mode holds: no half-semitone step)
