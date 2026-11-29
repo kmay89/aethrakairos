@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "کیوشده · PLAY برای شنیدن",
  "empty — LOAD a pick, or a pad": "خالی — با LOAD یک انتخاب، یا یک پد",
  "fader {pct}% to B": "فیدر {pct}% به سمتِ B",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "اتاقک بسته شد و فیدر روی {pct}% به سمتِ B ماند — میکس همان‌جا می‌ماند که دستت رهایش کرد، تا «خودکار» در اتاقک آن را پس بگیرد",
  "loaded · cued at {time}": "بارشده · کیو در {time}",
  "nothing to cue — LOAD a pick, or a pad": "چیزی برای cue نیست — با LOAD یک انتخاب، یا یک پد",
  "nothing to play — LOAD a pick, or a pad": "چیزی برای پخش نیست — با LOAD یک انتخاب، یا یک پد",

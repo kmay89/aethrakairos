@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "imeandaliwa · PLAY kuusikiliza",
  "empty — LOAD a pick, or a pad": "tupu — LOAD chaguo, au pedi",
  "fader {pct}% to B": "fader {pct}% kuelekea B",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "Kibanda kimefungwa huku fader ikiwa imeshikiliwa {pct}% kuelekea B — mchanganyiko unabaki pale mkono wako ulipouacha hadi OTOMATIKI, kibandani, iuchukue tena",
  "loaded · cued at {time}": "imepakiwa · imeandaliwa saa {time}",
  "nothing to cue — LOAD a pick, or a pad": "hakuna cha ku-cue — LOAD chaguo, au pedi",
  "nothing to play — LOAD a pick, or a pad": "hakuna cha kucheza — LOAD chaguo, au pedi",

@@ -105,7 +105,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' VINYL_SONG_FRAMES, vinylSongRate, vinylToTape, makeVinylSong, vinylSongCommand, vinylSongProcess,' +
   ' SYN_TUNING, synSectionAt, synAhead, synFeatAhead, synCue, synSeamGlide, synKeyTerm, synDealSeed, synLookahead,' +
   ' iosMajor, iosGraphAllowed, iosRatesOk, IOS_SAME_TEMPO, IOS_SAME_DRIFT, IOS_SEAM_SEEK, IOS_SEAM_SEEKS, iosSeamPlan, pickOverride, lagOverride, srcClean, crossoverSource,' +
-  ' XO_TOL, XO_ACCEPT, XO_SEEKS, crossoverAligned, giveWinner, HIDE_RESOLVE_S, HIDE_RETRY_S, HIDE_TRIES, hideAction, stayPutRule,' +
+  ' XO_TOL, XO_ACCEPT, XO_SEEKS, crossoverAligned, giveWinner, HIDE_RESOLVE_S, HIDE_RETRY_S, HIDE_TRIES, hideAction, pressGate, stayPutRule,' +
   ' SENTINEL_FLOOR, sentinelTrip };';
 const S = new Function(code)();
 
@@ -656,9 +656,10 @@ test('the record on air never moves: A holds, B is matched to it throughout, and
   // the landing writes the one key-lock rule's pitch mode (at 1× inaudible; switched on at a rate still 3 % off it was a half-semitone step)
   assert.match(html, /if \(u >= 1\)\{ this\._home = null; this\._homeLock\(h\.d\); \}/, '_homeTick lands');
   // the way home ends WHERE IT IS: the rate as it stands becomes a carried ratio (synced by it), never a step of the gap left
-  assert.match(html, /_homeDrop\(d\)\{[\s\S]{0,400}DECKS\.carry\(i, \(h\.d\.a\.playbackRate \|\| h\.to\) \/ \(h\.speed \|\| 1\)\);[^\n]*\n\s*this\._homeLock\(h\.d\);/, '_homeDrop carries the ratio to the speed the walk was composed with');
-  assert.match(html, /this\._home = \{ d, from, to, t0: performance\.now\(\), secs, speed: SPEED\.rate \|\| 1 \};/, 'the walk remembers its speed (a tap has moved SPEED.rate by the time the drop runs: dividing by the new speed swallowed the tap)');
-  assert.ok(!/_homeDrop\(d\)\{[\s\S]{0,600}playbackRate = /.test(html), '_homeDrop writes no rate');
+  assert.match(html, /_homeDrop\(d\)\{[\s\S]{0,1200}DECKS\.carry\(i, \(h\.d\.a\.playbackRate \|\| h\.to\) \/ \(h\.speed \|\| 1\)\);[^\n]*\n\s*this\._homeLock\(h\.d\);/, '_homeDrop carries the ratio to the speed the walk was composed with');
+  assert.match(html, /this\._home = \{ d, a: d\.a, src: d\.a\.src, from, to, t0: performance\.now\(\), secs, speed: SPEED\.rate \|\| 1 \};/, 'the walk remembers its speed (a tap has moved SPEED.rate by the time the drop runs: dividing by the new speed swallowed the tap)');
+  // (it writes a rate only to a record nobody hears — paused, or retired from the air — which is simply put at its own tempo: mixerRig below)
+  assert.match(html, /_homeDrop\(d\)\{[\s\S]{0,900}if \(h\.d\.a\.paused \|\| !AE\.decks \|\| h\.d !== AE\.decks\[AE\.active\]\)\{\s*const r = deckRate\(h\.to\);\s*try \{ if \(h\.d\.a\.playbackRate !== r\) h\.d\.a\.playbackRate = r; \} catch \(e\)\{\}\s*this\._homeLock\(h\.d\);\s*return;\s*\}\s*if \(i >= 0/, '_homeDrop writes no rate to the record on air');
   assert.match(html, /carry\(i, ratio\)\{[\s\S]{0,300}s\.pitch = r; s\.synced = Math\.abs\(r - 1\) > 1e-6;/, 'DECKS.carry: the ratio is a sync');
   assert.match(html, /DECKS\.carry\(i, r \/ \(SPEED\.rate \|\| 1\)\);/, 'the hand-mode cancel carries the same way');
   assert.match(html, /this\._homeLock\(d\); return; \}/, 'a way home of no length');
@@ -678,6 +679,148 @@ test('the record on air never moves: A holds, B is matched to it throughout, and
   assert.match(html, /k = seamPitchCarry\(this\._pA, 0\);\s*\/\/ the on-air record holds its own pitch too/, '_applyRates');
 });
 
+/* THE MIXER, RUN. fire, cancel, update, run, finish, the way home and
+   _seamLocks straight from the page's MIXER, against stand-in elements that
+   log every rate, pitch-mode and play() in order — what the pins above can only
+   say about the source, this says about what happens. The planner's own work
+   (arm), the cue, the warm and the sampler's timer are stood down. */
+function mixerRig(o){
+  o = o || {};
+  const src = html.slice(html.indexOf('const MIXER = {') + 'const MIXER = '.length, html.indexOf('\n/* hidden tabs get no rAF'));
+  const setPitchLock = new Function('return ' + html.match(/function setPitchLock\(a, on\)\{[\s\S]*?\n\}/)[0])();
+  const median = new Function('return ' + html.match(/function median\(arr\)\{[\s\S]*?\n\}/)[0])();
+  const clock = { ms: 0 }, log = [];
+  const param = v => ({ value: v, cancelScheduledValues(){}, setValueAtTime(x){ this.value = x; }, linearRampToValueAtTime(){}, setValueCurveAtTime(){} });
+  const el = (name, t) => {
+    const a = { name, paused: false, ended: false, currentTime: t, duration: 300, readyState: 4, src: 'http://x/' + name + '.mp3', _r: 1, _pp: true };
+    Object.defineProperty(a, 'playbackRate', { get(){ return this._r; }, set(v){ this._r = v; log.push(['rate', name, v]); } });
+    Object.defineProperty(a, 'preservesPitch', { get(){ return this._pp; }, set(v){ this._pp = v; log.push(['pp', name, v]); } });
+    a.play = () => { a.paused = false; log.push(['play', name]); return Promise.resolve(); };
+    a.pause = () => { a.paused = true; };
+    return a;
+  };
+  const deck = (name, t) => ({ a: el(name, t), gain: { gain: param(1) }, shelf: { gain: param(0) }, norm: 1 });
+  const slot = () => ({ owner: 'free', trackIdx: -1, pitch: 1, synced: false, cue: 0 });
+  const AE = { decks: [deck('A', 99.9), deck('B', 0)], active: 0, graphLive: true, ctx: { currentTime: 10 }, mic: { on: false }, xfading: false };
+  AE.decks[1].a.paused = true;
+  const tracks = [{ title: 'alpha' }, { title: 'beta' }, { title: 'gamma' }];
+  const player = { tracks, cur: 0, playing: true, repeat: 'off', commitMix(i){ this.cur = i; }, hasNext(){ return true; } };
+  const DECKS = { slots: [slot(), slot()], fader: { hand: false, x: 0 }, focus: -1,
+    pitch(i){ const s = this.slots[i]; return s && s.pitch > 0 ? s.pitch : 1; },
+    carry(i, r){ const s = this.slots[i]; s.pitch = r; s.synced = Math.abs(r - 1) > 1e-6; },
+    settle(){ this.fader.x = AE.active; }, autoStart(){}, setFader(x){ this.fader.x = x; }, gainWrite(p, v){ if (p && v != null) p.value = v; } };   // (the handle: at the on-air end once settled, as the booth's)
+  const SPEED = { rate: o.speed || 1, keyLock: true };
+  const env = { AE, DECKS, SPEED, player, setPitchLock, median, deckRate: r => r, performance: { now: () => clock.ms },
+    window: {}, document: { hidden: false }, IS_IOS: false, BEATMIX_BASS_DUCK: -14, PI: Math.PI, el: {},
+    activeDeck: () => AE.decks[AE.active], normLin: () => 1, seamStreamReady: () => true, ratesHeld: () => false,
+    syncMixHud(){}, applyVolume(){}, toast(){}, T: s => s, escapeHTML: s => s, PERSIST: { poke(){} },
+    setInterval: () => 1, clearInterval(){}, setTimeout: () => 1, clearTimeout(){} };
+  for (const k of ['keyLockFor', 'glideRates', 'seamPitchCarry', 'seamHomeSecs', 'seamHomeRate', 'xfaderCancelMode', 'XFADER_STEP_ASIDE',
+    'clockReset', 'makeMediaClock', 'SEAM_CUE_LAT', 'clamp01', 'seamEntry', 'seamLeadFor', 'seamDeferBar', 'xfadeCurve', 'seamOutHold',
+    'xfaderPosFromSeam', 'xfaderHeld', 'seamPhaseTrim', 'seamPhaseErr', 'seamNudge', 'MIX_STYLES', 'MIX_STYLE_ORDER', 'styleExitBase']) env[k] = S[k];
+  const M = new Function(...Object.keys(env), 'return ' + src + ';')(...Object.values(env));
+  let arms = 0;
+  Object.assign(M, { arm(){ arms++; }, _uncue(){}, _cueHolds: () => false, _cueStop(){}, _warmB(){}, _clearPreloadListener(){}, _armSampler(){} });
+  const plan = Object.assign({ type: 'beatmix', bpmA: 124, bpmB: 126, beats: 16, seconds: 7.7, startA: 100, startB: 0.5 }, o.plan);
+  // armed onto beta, A at its bar line: fire() is the next thing that happens
+  const arm = () => { M.plan = plan; M.next = 1; M.phase = 'armed'; };
+  // the seam's audio clock moved on to f, and a frame ran
+  const at = f => { AE.ctx.currentTime = M.audioT0 + f * M.overlap; clock.ms += 16; M.update(clock.ms / 1000, 0.016); };
+  return { M, AE, DECKS, SPEED, player, log, clock, arm, at, el, A: AE.decks[0], B: AE.decks[1], arms: () => arms };
+}
+test('fire(): the uncued 1× blend rides the resampler — B\'s lock written before its rate and its play(), the record on air never written', () => {
+  const r = mixerRig(); r.arm(); r.M.fire(0);
+  assert.equal(r.M.phase, 'running');
+  const iPP = r.log.findIndex(e => e[0] === 'pp' && e[1] === 'B'), iRate = r.log.findIndex(e => e[0] === 'rate' && e[1] === 'B'), iPlay = r.log.findIndex(e => e[0] === 'play' && e[1] === 'B');
+  assert.ok(iPP >= 0 && r.log[iPP][2] === false, 'B resampled (the bare call wrote nothing: B rode the stretcher, 15 ms of flam)');
+  assert.ok(iPP < iRate && iRate < iPlay, 'lock, then rate, then play(): B resamples from its first sample · ' + JSON.stringify(r.log));
+  assert.ok(!r.log.some(e => e[0] === 'pp' && e[1] === 'A'), 'the record on air keeps its pitch mode');
+  assert.ok(Math.abs(r.B.a.playbackRate - 124 / 126) < 1e-9 && r.A.a.playbackRate === 1);
+  // SPEED.apply's bare call is valid mid-seam: both decks, for the speed as it stands
+  r.SPEED.rate = 1.25; r.M._seamLocks();
+  assert.ok(r.B.a.preservesPitch === true && r.A.a.preservesPitch === true, 'at 1.25× the lock comes back on the incoming');
+  // the stretcher stays on where vinyl would be a step: off the listener's 1×, or past SYNC_VINYL_MAX
+  for (const [o, why] of [[{ speed: 1.25 }, '1.25×'], [{ plan: { bpmA: 128, bpmB: 120 } }, '120 → 128']]){
+    const q = mixerRig(o); q.arm(); q.M.fire(0);
+    assert.ok(q.B.a.preservesPitch === true && !q.log.some(e => e[0] === 'pp' && e[1] === 'A'), why + ': B keeps the lock, A untouched');
+  }
+});
+test('a running seam outlives the planning controls: nothing written, and MIX off or repeat-one run it to its end and arm nothing after', () => {
+  for (const reason of S.XFADER_STEP_ASIDE){
+    const r = mixerRig(); r.arm(); r.M.fire(0); r.at(0.3);
+    const n = r.log.length, gA = r.A.gain.gain.value, gB = r.B.gain.gain.value, rB = r.B.a.playbackRate;
+    r.M.cancel(reason);
+    assert.equal(r.M.phase, 'running', reason + ': the seam runs on (it used to cut A in 30 ms and snap B\'s tempo at full level)');
+    assert.ok(r.log.length === n && r.A.gain.gain.value === gA && r.B.gain.gain.value === gB && r.B.a.playbackRate === rB && !r.A.a.paused, reason + ': nothing written');
+  }
+  // the control case: with MIX on the rig does arm once the seam has landed (B is under ninety seconds from its end)
+  const ctl = mixerRig(); ctl.B.a.duration = 60; ctl.arm(); ctl.M.fire(0); ctl.at(0.5); ctl.at(1.001);
+  assert.equal(ctl.M.phase, 'idle'); ctl.M.update(1, 0.016); assert.ok(ctl.arms() > 0, 'the rig sees an arm');
+  for (const act of ['off', 'repeat']){
+    const r = mixerRig(); r.B.a.duration = 60; r.arm(); r.M.fire(0); r.at(0.3);
+    if (act === 'off') r.M.setOn(false); else r.player.repeat = 'one';
+    r.at(0.6); assert.equal(r.M.phase, 'running', act + ': still running');
+    r.at(1.001); assert.equal(r.M.phase, 'idle', act + ': landed by its own clock (finish)');
+    assert.ok(r.M._home && r.M._home.d === r.B, act + ': B on its way home');
+    for (let k = 0; k < 400 && r.M._home; k++){ r.clock.ms += 16; r.M.update(r.clock.ms / 1000, 0.016); }
+    assert.ok(!r.M._home && Math.abs(r.B.a.playbackRate - 1) < 1e-9 && r.B.a.preservesPitch === true, act + ': the walk home lands (MIX off froze it part-way)');
+    assert.equal(r.arms(), 0, act + ': nothing armed after it');
+  }
+});
+test('a torn-down blend: a lost graph and a stop still end it; the record left on air walks home, a paused one is retuned at once', () => {
+  // 'direct' (the graph gone) and 'route' tear it down — and B, heard, walks home under half a cent a frame, its lock only at the landing
+  for (const how of ['direct', 'route']){
+    const r = mixerRig(); r.arm(); r.M.fire(0); r.at(0.3);
+    if (how === 'direct'){ r.AE.graphLive = false; r.M.update(r.clock.ms / 1000, 0.016); } else r.M.cancel('route');
+    assert.equal(r.M.phase, 'idle', how + ' tears it down');
+    assert.ok(r.M._home && r.M._home.d === r.B && r.B.a.playbackRate < 0.99, how + ': no snap to its own tempo (~25 cents at full level)');
+    let prev = r.B.a.playbackRate, worst = 0;
+    for (let k = 0; k < 400 && r.M._home; k++){
+      assert.equal(r.B.a.preservesPitch, false, how + ': the blend\'s pitch mode until it lands');
+      r.clock.ms += 16; r.M.update(r.clock.ms / 1000, 0.016);
+      worst = Math.max(worst, Math.abs(1200 * Math.log2(r.B.a.playbackRate / prev))); prev = r.B.a.playbackRate;
+    }
+    assert.ok(!r.M._home && Math.abs(r.B.a.playbackRate - 1) < 1e-9 && r.B.a.preservesPitch === true && worst < 0.5, how + ': landed, locked · worst ' + worst.toFixed(3) + ' cents a frame');
+  }
+  // a stop: player.pause() has paused the record on air before update() sees it — retuned at once, nothing to walk
+  const r = mixerRig(); r.arm(); r.M.fire(0); r.at(0.3);
+  r.player.playing = false; r.B.a.pause();
+  r.M.update(r.clock.ms / 1000, 0.016);
+  assert.equal(r.M.phase, 'idle', 'a stop tears it down');
+  assert.ok(r.M._home == null && r.B.a.playbackRate === 1 && r.B.a.preservesPitch === true, 'a paused B is at its own tempo, locked, with no walk to outlive the stop');
+});
+test('the way home is void once its record is not the one heard: paused or retired, rebuilt, or replaced', () => {
+  const walking = () => { const r = mixerRig(); r.arm(); r.M.fire(0); r.at(0.5); r.at(1.001); assert.ok(r.M._home && r.M._home.d === r.B); return r; };
+  // the on-air record, still walking, taken by a writer (a SPEED tap): the ratio it stands at is carried (no step)
+  { const r = walking(), rate = r.B.a.playbackRate; r.M._homeDrop();
+    assert.ok(Math.abs(r.DECKS.slots[1].pitch - rate) < 1e-12 && r.DECKS.slots[1].synced && r.B.a.playbackRate === rate, 'on air: carried where it is'); }
+  // paused mid-walk (a stop), then a SPEED tap or a platter touch: put at its own tempo, nothing carried (the song played on ~20 cents flat under KEY LOCK)
+  { const r = walking(); r.B.a.pause(); r.M._homeDrop(r.B);
+    assert.ok(r.DECKS.slots[1].pitch === 1 && r.DECKS.slots[1].synced === false && r.B.a.playbackRate === 1 && r.B.a.preservesPitch === true, 'paused: home, locked, not synced'); }
+  // retired from the air (NEXT out of a blend: B fades on the other deck's start)
+  { const r = walking(); r.AE.active = 0; r.M._homeDrop();
+    assert.ok(r.DECKS.slots[1].pitch === 1 && r.DECKS.slots[1].synced === false && r.B.a.playbackRate === 1, 'retired: home, not synced'); }
+  // the deck's element rebuilt (AirPlay's setDirect, then SPEED.apply at 1.25×): the fresh element's 1.0 is not a ratio to carry
+  { const r = walking(); r.M._home.to = 0.97;            // (a target the fresh element does not have, so a write shows)
+    r.B.a = r.el('B2', 0); r.B.a.paused = true; r.B.a.src = ''; r.SPEED.rate = 1.25; r.M._homeDrop();
+    assert.ok(r.DECKS.slots[1].pitch === 1 && r.DECKS.slots[1].synced === false && !r.log.some(e => e[1] === 'B2'), 'rebuilt: nothing carried (it was 1/1.25, synced), nothing written to the new element'); }
+  // a new record loaded onto the walking deck (its loader writes its own rate): the walk neither glides it nor lands the old record's rate on it
+  { const r = walking(); r.M._home.to = 0.97;            // the old record's own tempo (a hand's SYNC it carried), not the new one's
+    r.B.a.src = 'http://x/gamma.mp3'; r.B.a.playbackRate = 1; r.B.a.preservesPitch = true; r.DECKS.slots[1].pitch = 1;
+    const n = r.log.length;
+    for (let k = 0; k < 400; k++){ r.clock.ms += 16; r.M.update(r.clock.ms / 1000, 0.016); }
+    assert.ok(r.M._home == null && r.B.a.playbackRate === 1 && r.log.length === n, 'replaced: nothing written to the new record · ' + JSON.stringify(r.log.slice(n, n + 3))); }
+});
+test('the mix tuner names the pair ahead: a running seam\'s next is the record that has just taken the air', () => {
+  const src = html.match(/function conMixPair\(\)\{[\s\S]*?\n\}/)[0];
+  const tracks = [{ title: 'alpha' }, { title: 'beta' }, { title: 'gamma' }];
+  const run = (phase, cur) => new Function('player', 'MIXER', 'AE', 'DECKS', 'return (' + src + ')();')(
+    { tracks, cur, _committedNext: null }, { phase, next: 1 }, { decks: [{}, {}], active: 1 }, { slots: [{ owner: 'free' }, { owner: 'free' }] });
+  assert.equal(run('armed', 0).B.title, 'beta', 'armed: the plan\'s record');
+  const p = run('running', 1);
+  assert.ok(p.A.title === 'beta' && p.B.title === 'gamma', 'running: beta → gamma, never beta → beta (Save fix keyed the record to itself)');
+  assert.match(html, /const plan = \(MIXER\.phase === 'armed' && MIXER\.plan && MIXER\.next !== -1\) \? MIXER\.plan/, 'the tuner reads the plan only while armed');
+});
 test('drift trim is proportional, clamped, and signed right', () => {
   assert.ok(S.driftTrim(0.01) > 0, 'behind → speed up');
   assert.ok(S.driftTrim(-0.01) < 0, 'ahead → slow down');
@@ -5326,8 +5469,11 @@ test('the tempo gates are one number: SYNC refuses beyond it, the vinyl ride is 
   // …and every writer of a deck's pitch mode goes through it (two that disagreed flipped the record on air at a seam's first sample)
   assert.match(html, /setPitchLock\(d\.a, keyLockFor\(this\.keyLock, this\.rate, s && s\.synced, s && s\.pitch\)\);/, 'SPEED.apply');
   assert.match(html, /setPitchLock\(nd\.a, keyLockFor\(SPEED\.keyLock, SPEED\.rate, sl && sl\.synced, sl && sl\.pitch\)\);\s*return true;/, '_seat');
-  assert.match(html, /const g = glideRates\(p\.bpmA, p\.bpmB, 0\), k = seamPitchCarry\(this\._pA, 0\);\s*this\._seamLocks\(\);\s*od\.a\.playbackRate = this\._lastRateA/, 'fire(): the blend\'s pitch modes (_seamLocks), no rate of the record on air touched');
-  assert.match(html, /_seamLocks\(\)\{[\s\S]{0,700}setPitchLock\(od\.a, keyLockFor\(SPEED\.keyLock, SPEED\.rate, s && s\.synced, s && s\.pitch\)\);\s*setPitchLock\(nd\.a, keyLockFor\(SPEED\.keyLock, SPEED\.rate, true, glideRates\(p\.bpmA, p\.bpmB, 0\)\.rateB \* seamPitchCarry\(this\._pA, 0\)\)\);/, '_seamLocks: the record on air by its slot, the incoming for its ratio');
+  assert.match(html, /const g = glideRates\(p\.bpmA, p\.bpmB, 0\), k = seamPitchCarry\(this\._pA, 0\);\s*this\._seamLocks\(od, nd, true\);[^\n]*\n\s*od\.a\.playbackRate = this\._lastRateA/, 'fire(): B\'s pitch mode (_seamLocks, its decks named), before any rate; no rate of the record on air touched');
+  // (a bare call in fire() reads outDeck and AE.active before they describe the new seam: it wrote nothing, and every uncued 1× blend rode the stretcher)
+  { const fire = html.slice(html.indexOf('  fire(now){'), html.indexOf('  _refused(od, nd){'));
+    assert.ok(fire.length > 1000 && !fire.includes('this._seamLocks();'), 'fire() never calls _seamLocks bare'); }
+  assert.match(html, /_seamLocks\(od = this\.outDeck, nd = AE\.decks && AE\.decks\[AE\.active\], incomingOnly = false\)\{[\s\S]{0,700}if \(!incomingOnly\) setPitchLock\(od\.a, keyLockFor\(SPEED\.keyLock, SPEED\.rate, s && s\.synced, s && s\.pitch\)\);\s*setPitchLock\(nd\.a, keyLockFor\(SPEED\.keyLock, SPEED\.rate, true, glideRates\(p\.bpmA, p\.bpmB, 0\)\.rateB \* seamPitchCarry\(this\._pA, 0\)\)\);/, '_seamLocks: the record on air by its slot, the incoming for its ratio');
   // a speed or key-lock tap while a seam runs: the seam owns the rates, the pitch modes follow the new speed (a lock dropped for the 1× vinyl ride stayed off at 1.25×: a major third sharp)
   assert.match(html, /if \(seam\) MIXER\._seamLocks\(\);\s*if \(AE\.decks && !seam\) AE\.decks\.forEach/, 'SPEED.apply mid-seam');
   // the cancel's retune is the plain rule (a hand-mode cancel's carried ratio is synced, so the blend's pitch mode holds: no half-semitone step)
@@ -5377,7 +5523,9 @@ test('the hand on the platter: a dropped hand re-takes the record, a still finge
   assert.match(html, /lift\(t\)\{[\s\S]{0,400}const v = vinylThrowSpeed\(p\.v, Math\.max\(0, \(\(t > 0 \? t : performance\.now\(\)\) - p\.t\) \/ 1000 - VINYL_INPUT_PERIOD\)\);/);
   assert.ok(S.vinylThrowSpeed(3, Math.max(0, 0.0167 - S.VINYL_INPUT_PERIOD)) > 2.9, 'a flick read a frame late keeps its speed');
   assert.match(html, /const to = Math\.max\(0, this\._landing\(place\) \+ vinylBackLead\(this\._seekLat, this\.rate\)\);/);
-  assert.match(html, /if \(holding\(\)\)\{ this\.post\(\{ op: 'rebase' \}\); return; \}\s*this\.drop\(\);/);
+  assert.match(html, /if \(holding\(\)\)\{ this\.rebase\(\); return; \}\s*this\.drop\(\);/);
+  // …the room's tape rebases bare; the song tape's edge is put where the element landed, read at 'seeked', in the same message
+  assert.match(html, /rebase\(\)\{\s*if \(!this\.song\(\)\)\{ this\.post\(\{ op: 'rebase' \}\); return; \}[\s\S]{0,120}this\.post\(\{ op: 'rebase', at: VINYL\._edgeOf\(d\) \}\);/);
   assert.match(html, /if \(idle && this\.mode === 'stopped'\)\{/, 'the stopped platter restarts, latched or one-shot');
   assert.match(html, /this\.lag > \(this\.song\(\) \? VINYL_RING_SEC : VINYL\.ringSec\(\)\) - 3/, 'the reach is the ring\'s real length');
   assert.match(html, /processorOptions: \{ seconds: VINYL\.ringSec\(\) \}/);
@@ -10720,6 +10868,209 @@ await Promise.all(pending);
     assert.ok(outL.subarray(8192 + 512).every(v => v === 0), 'silent once the fade is done');
     assert.equal(V.S.engaged, false);
   });
+  /* ---- P5: the iPhone's platter matches the record — its level, its rebase, its hand-over ---- */
+  const V5 = new Function(block('vinyl') + '\nreturn { vinylSongGain, elementHonoursVolume, vinylSongEdge, vinylHandoverAt, vinylClockKind };')();
+  test('song tape: its level is the element\'s — the slider only where the element hears it, the trim only where the graph carries it, the mute always', () => {
+    const g = V5.vinylSongGain;
+    // today's iPhone route (deaf element, no graph): unity whatever the slider — a grab dropped 3.6 dB at 0.8, 12 dB at 0.5, everything at 0
+    for (const v of [0.8, 1, 0.5, 0]) assert.equal(g(v, 0.676, false, false, false), 1, 'slider ' + v);
+    assert.equal(g(0.8, 0.676, false, false, true), 0, 'the mute is the mute');
+    assert.ok(Math.abs(g(0.5, 0.676, true, false, false) - 0.5) < 1e-12, 'an element that hears its volume: the slider, once (never its square)');
+    assert.ok(Math.abs(g(0.5, 0.676, true, true, false) - 0.338) < 1e-12, '…and the trim where the graph carries it');
+    assert.equal(g(1, 3, false, true, false), 1.5, 'clamped'); assert.equal(g(1, NaN, false, true, false), 1);
+    // the volume test asks the element: a read-only one (iOS) says no, a normal one yes, and it is put back
+    const ro = { get volume(){ return 1; }, set volume(x){} };
+    let vv = 0.3; const rw = { get volume(){ return vv; }, set volume(x){ vv = x; } };
+    assert.equal(V5.elementHonoursVolume(ro), false);
+    assert.equal(V5.elementHonoursVolume(rw), true); assert.equal(vv, 0.3, 'restored');
+    // wired: master → post → (direct | limiter); the tape joins at post; the master still follows the slider, and the piano is on it
+    assert.match(html, /AE\.master\.connect\(AE\.post\); AE\.post\.connect\(AE\.direct\); AE\.direct\.connect\(AE\.out\);/);
+    assert.match(html, /AE\.post\.connect\(node\); node\.connect\(g\); g\.connect\(AE\.out\);/, 'the limiter taps post');
+    assert.match(html, /node\.connect\(gain\); gain\.connect\(AE\.post \|\| AE\.master/, 'the tape is summed after the master');
+    assert.match(html, /const v = vinylSongGain\(el\.vol \? parseInt\(el\.vol\.value, 10\) \/ 100 : 1, d && d\.norm, elementHonoursVolume\(\), !!AE\.graphLive, !!AE\.muted\);/);
+    assert.match(html, /if \(AE\.master\) setMasterGain\(IS_IOS && IOS_GRAPH \? 1 : v, 0\.03\);/, 'the master is not pinned on iOS');
+    assert.match(html, /const dest = AE\.master \|\| AE\.ctx\.destination;\s*this\.engine\.init/, 'the piano feeds the master');
+  });
+  test('song tape: the user\'s mute is the deaf element\'s own, and a platter let go never clears it', () => {
+    const src = (start, end) => { const a = html.indexOf(start); assert.ok(a > 0, start); return html.slice(a, html.indexOf(end, a) + end.length); };
+    const fn = src('function applyUserMute(){', '\n}\n'), mu = src('  _mute(on){', '\n  },');
+    const mk = () => ({ a: { muted: false }, _userMuted: false, _seekPending: false });
+    const d0 = mk(), d1 = mk();
+    const env = { AE: { decks: [d0, d1], muted: false, graphLive: false }, deaf: true };
+    const { VINYL, applyUserMute } = new Function('env', 'const AE = env.AE, IOS_GRAPH = false; const elementHonoursVolume = () => !env.deaf; const activeDeck = () => AE.decks[0];\n'
+      + 'const VINYL = { _songMuted: null,\n' + mu + '\n};\n' + fn + '\nreturn { VINYL, applyUserMute };')(env);
+    // M, a grab, a lift: the lift used to sound the element at full under a muted player
+    env.AE.muted = true; applyUserMute();
+    assert.ok(d0.a.muted && d1.a.muted && d0._userMuted, 'M mutes the deaf elements');
+    VINYL._mute(true); VINYL._mute(false);
+    assert.equal(d0.a.muted, true, 'the platter let go: the user\'s mute holds');
+    env.AE.muted = false; applyUserMute(); assert.equal(d0.a.muted, false, 'unmuted');
+    // a grab, M during the hold, the lift
+    VINYL._mute(true); env.AE.muted = true; applyUserMute(); VINYL._mute(false);
+    assert.equal(d0.a.muted, true, 'muted mid-scratch: still muted at the lift');
+    // muted, a grab, the unmute during the hold: the hand keeps the element quiet until it lets go
+    VINYL._mute(true); env.AE.muted = false; applyUserMute();
+    assert.equal(d0.a.muted, true, 'the hand still has the record');
+    VINYL._mute(false); assert.equal(d0.a.muted, false, 'and gives the element back at the lift');
+    // a resume seek's mute is its own
+    env.AE.muted = true; applyUserMute(); d0._seekPending = true; env.AE.muted = false; applyUserMute();
+    assert.equal(d0.a.muted, true, 'a seek still landing keeps its mute');
+    // an element that hears its volume: the slider does the muting, a.muted is left alone
+    const d2 = mk(); env.AE.decks = [d2]; env.deaf = false; env.AE.muted = true; applyUserMute();
+    assert.equal(d2.a.muted, false);
+    assert.match(html, /VINYL\.songVolume\(\);[^\n]*\n\s*applyUserMute\(\);/, 'applyVolume asks');
+    assert.match(html, /a\.addEventListener\('volumechange', \(\) => \{ if \(d\.a === a && d\._userMuted && AE\.muted && !a\.muted\) a\.muted = true; \}\);/, 'an element unmuted under the user\'s mute is muted again');
+  });
+  // the song tape run block by block with the context's clock (now = the block's first frame)
+  const songT = (T, out) => { let now = 0; return { get now(){ return now; }, run(k, R){ for (let j = 0; j < k; j++){ const a = new Float32Array(128), b = new Float32Array(128); S.vinylSongProcess(T, a, b, 128, now); if (out) out.push(...a); if (R) R.push(...b); now += 128 / sr; } } }; };
+  test('song tape: a re-grab during a hold-release rebases onto where the element landed — no jump, no wind-up', () => {
+    const T = S.makeVinylSong(sr, tape(tsr * 30), null, tsr), B = songT(T);
+    S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage', gen: 1 });
+    B.run(75);
+    S.vinylSongCommand(T, { op: 'grab' });
+    for (let k = 1; k <= 8; k++){ S.vinylSongCommand(T, { op: 'handAt', x: -0.5 * k / 8 }); B.run(5); }   // pulled back half a second
+    B.run(60);
+    // slip off, lifted: the deck is sent to the platter's place, and a finger has the record again before it lands (the edge runs on from the pre-seek clock)
+    const to = T.pos / tsr + 0.12;
+    B.run(110);
+    const before = { pos: T.pos, to: T.handTo, from: T.handFrom };
+    S.vinylSongCommand(T, { op: 'rebase', at: to });          // read at 'seeked'
+    assert.ok(Math.abs(T.pos - to * tsr) <= 3, 'the head is where the element landed: ' + ((T.pos - to * tsr) / tsr * 1000).toFixed(2) + ' ms');
+    assert.ok(Math.abs((T.handTo - before.to) - (T.pos - before.pos)) < 1e-6 && Math.abs((T.handFrom - before.from) - (T.pos - before.pos)) < 1e-6, 'the finger\'s place moved with it');
+    const p0 = T.pos;
+    B.run(150);                                                 // 0.4 s: the element plays on, the finger is still
+    S.vinylSongCommand(T, { op: 'clock', at: to + 0.4, rate: 1 });
+    B.run(40);
+    assert.ok(Math.abs(T.pos - p0) < 0.001 * tsr, 'a later soft clock moves the head ' + ((T.pos - p0) / tsr * 1000).toFixed(2) + ' ms (it jumped 2.8 s)');
+    assert.ok(Math.abs(T.platter.rate) < 0.05, 'and the record stays still under the finger: ' + T.platter.rate.toFixed(3) + '× (it wound to 8×)');
+    // wired: the soft clock waits while a seek is in flight; a timed-out landing with a finger down is still listened for
+    assert.match(html, /if \(d && !this\._back && !d\.a\.seeking && \(now - VINYL\._clockAt > 500 \|\| VINYL\._clockDue\(d\)\)\) VINYL\._clock\(false\);/);
+    assert.match(html, /if \(holding\(\)\)\{\s*this\._back = null;\s*if \(this\.song\(\)\)\{ b\.late = true; return; \}/);
+    assert.match(html, /if \(b\.late\)\{ if \(this\.engaged && this\._gen === gen && !this\._back && holding\(\)\) this\.rebase\(\); return; \}/);
+  });
+  test('song tape: a jump of the edge under an engaged record takes the head and the finger with it, under a fade with no click', () => {
+    // a 202.5 Hz tone: both jumps land half a cycle out of phase, so a cut is a step the size of the tone
+    const f = 202.5, tone = new Int16Array(tsr * 30);
+    for (let i = 0; i < tone.length; i++) tone[i] = Math.round(16384 * Math.sin(2 * Math.PI * f * i / tsr));
+    const bound = 2 * Math.PI * f / sr * 0.5 * 1.1 + 1 / (S.VINYL_RAMP_SEC * sr);   // the tone's own slope, plus the fade between two of it
+    for (const jump of [-2.6, 1]) for (const finger of [false, true]){
+      const T = S.makeVinylSong(sr, tone, null, tsr), out = [], B = songT(T, out);
+      S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
+      S.vinylSongCommand(T, { op: 'engage', gen: 1 });
+      B.run(40);
+      if (finger){ S.vinylSongCommand(T, { op: 'grab' }); S.vinylSongCommand(T, { op: 'handAt', x: -0.2 }); B.run(40); }
+      const before = { pos: T.pos, to: T.handTo }, i0 = out.length, d = jump * tsr;
+      S.vinylSongCommand(T, { op: 'clock', at: T.written / tsr + jump, rate: 1 });   // a beat jump (FX._seek) nobody told the tape about
+      B.run(20);
+      const tag = jump + ' s' + (finger ? ', a finger down' : '');
+      if (finger) assert.ok(Math.abs((T.handTo - before.to) - d) < 1 && Math.abs(T.platter.rate) < 0.05, tag + ': the finger\'s place went with it, the record stays still at ' + T.platter.rate.toFixed(3) + '×');
+      else assert.ok(Math.abs((T.pos - before.pos) - d - 20 * 128 * tsr / sr) < 4, tag + ': the head went with the edge');
+      let worst = 0; for (let i = i0 - 200; i < i0 + 800; i++) worst = Math.max(worst, Math.abs(out[i] - out[i - 1]));
+      assert.ok(worst < bound, tag + ': the output crosses over without a step — worst ' + worst.toFixed(4) + ' (bound ' + bound.toFixed(4) + ')');
+    }
+  });
+  test('song tape: a stalled element is waited for, never rewound onto — and a jump during a stall is still a jump', () => {
+    const K = V5.vinylClockKind;
+    assert.equal(K(10.5, 10, 0.5, 1, true), '', 'it played');
+    assert.equal(K(10, 10, 0.5, 1, true), 'stall', 'it stood still');
+    assert.equal(K(10.2, 10, 0.5, 1, true), 'stall', 'it crawled');
+    assert.equal(K(10.01, 10, 0.016, 1, false), 'stall', 'it is waiting for bytes');
+    assert.equal(K(10, 10, 0.016, 1, true), '', 'a frame is too soon to call a crawl');
+    assert.equal(K(10.01, 10, 0.15, 1, true), '', '…and so is a playhead that stuck for 150 ms on a busy main thread (the edge froze, the tape dropped out)');
+    assert.equal(K(7.4, 10, 0.5, 1, true), 'jump'); assert.equal(K(12, 10, 0.5, 1, true), 'jump');
+    assert.equal(K(7.4, 10, 0.5, 1, false), 'jump', 'a seek that lands into a wait is still a jump');
+    assert.equal(K(10, -1, 0, 1, true), '', 'no history: a plain clock');
+    const T = S.makeVinylSong(sr, tape(tsr * 30), null, tsr), B = songT(T);
+    S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage', gen: 1 });
+    let back = 0, last = T.pos;
+    const step = (secs, clock) => { const n = Math.round(secs * sr / 128); for (let j = 0; j < n; j++){ B.run(1); back = Math.max(back, last - T.pos); last = T.pos; } if (clock) S.vinylSongCommand(T, clock); };
+    step(0.5, { op: 'clock', at: 10.5, rate: 1 }); step(0.5, { op: 'clock', at: 11, rate: 1 });
+    // the element stalls at 11 s, and the main thread hears of it 0.4 s late: the edge has run on to 11.4
+    step(0.4, { op: 'clock', at: 11, rate: 1, stall: true });
+    step(0.5, { op: 'clock', at: 11, rate: 1, stall: true }); step(0.6, { op: 'clock', at: 11, rate: 1, stall: true });
+    // it plays again at t = 2.5 s, from 11
+    for (const at of [11.5, 12, 12.5, 13]) step(0.5, { op: 'clock', at, rate: 1 });
+    step(0.1);
+    assert.ok(back <= 1, 'the head never went back: ' + (back / tsr * 1000).toFixed(1) + ' ms at most (it replayed 0.4 s at every clock)');
+    assert.ok(Math.abs(T.written / tsr - 13.1) < 0.05, 'and the edge is back on the element: ' + (T.written / tsr).toFixed(3) + ' s');
+    // a stall, then a jump while stalled: the edge (and the head) go to the jump
+    step(0.3, { op: 'clock', at: 13.1, rate: 1, stall: true });
+    const p1 = T.pos;
+    S.vinylSongCommand(T, { op: 'clock', at: 5, rate: 1, stall: true, jump: true });
+    assert.ok(Math.abs(T.written - 5 * tsr) < 1 && T.pos < p1 - 7 * tsr && T.held, 'a jump is a jump, and the edge waits at its landing');
+    // wired: the main thread says which
+    assert.match(html, /const k = vinylClockKind\(ct, this\._clkCt, \(now - this\._clkT\) \/ 1000, m\.rate, d\.a\.readyState >= 3\);\s*if \(k === 'stall'\) m\.stall = true; else if \(k === 'jump'\) m\.jump = true;/);
+    assert.match(html, /const adv = S\.held \? 0 : st \* S\.deckRate;/, 'a held edge stands still');
+  });
+  test('song tape: the hand-over runs on DECKROUTE\'s dials — a grab and a lift leave no hole and no repeat beyond a block, at any block phase', () => {
+    const SR = 48000, Bk = 128, Gt = 0.05, Mt = 0.015;   // the device's tap and mute lags (relative: a mute is heard Mt after a graph event written with it)
+    const ONE = new Int16Array(SR * 20).fill(16384), RAMP = new Int16Array(SR * 20);
+    for (let i = 0; i < RAMP.length; i++) RAMP[i] = i % 32000;
+    const e0 = 5, wrap = x => { x %= 32000; if (x > 16000) x -= 32000; if (x < -16000) x += 32000; return x; };
+    // phase: where in a block the main thread acts (its messages land at the next boundary); old: today's arithmetic (no lead, the fade at once)
+    const replay = (phase, G, M, old) => {
+      const T = S.makeVinylSong(SR, ONE, RAMP, SR), L = [], R = [];
+      let now = 0;
+      const run = k => { for (let j = 0; j < k; j++){ const a = new Float32Array(Bk), b = new Float32Array(Bk); S.vinylSongProcess(T, a, b, Bk, now); L.push(...a); R.push(...b); now += Bk / SR; } };
+      const edge = t => old ? e0 + t : V5.vinylSongEdge(e0 + t, 1, G);
+      const at = t => old ? undefined : V5.vinylHandoverAt(t, M);
+      const tNow = () => now - (1 - phase) * Bk / SR;
+      S.vinylSongCommand(T, { op: 'clock', at: edge(0), rate: 1, hard: true });
+      run(100);
+      const tg = tNow();
+      S.vinylSongCommand(T, { op: 'clock', at: edge(tg), rate: 1, hard: true });
+      S.vinylSongCommand(T, { op: 'engage', gen: 1, at: at(tg) });
+      const ig = L.length; run(60);
+      for (let k = 0; k < 4; k++){ S.vinylSongCommand(T, { op: 'clock', at: edge(tNow()), rate: 1 }); run(190); }
+      const tl = tNow();
+      S.vinylSongCommand(T, { op: 'release', at: at(tl) });
+      const il = L.length; run(60);
+      // the tape's 0.5-gain crossing (L is gain × 0.5) and the song it plays there (R ÷ the gain); the element is heard Gt sooner than the graph
+      const cross = (from, up) => { for (let i = from; i < L.length; i++) if (up ? L[i] >= 0.25 : L[i] <= 0.25) return { x: i / SR, pos: R[i] * 32768 / (2 * L[i]) }; return null; };
+      const g = cross(ig, true), l = cross(il, false);
+      return {
+        hole: (g.x - tg - Mt) * 1000, rep: wrap((e0 + g.x + Gt) * SR - g.pos) / SR * 1000,     // grab: a gap before the tape is heard; music the tape plays again
+        lhole: (tl + Mt - l.x) * 1000, skip: wrap((e0 + l.x + Gt) * SR - l.pos) / SR * 1000,   // lift: a gap before the element is heard; music jumped over
+      };
+    };
+    for (const ph of [0.1, 0.5, 0.95]){
+      const n = replay(ph, Gt, Mt, false), o = replay(ph, 0, 0, true), z = replay(ph, Gt, 0, false);
+      const f = r => 'grab ' + r.hole.toFixed(1) + ' ms hole / ' + r.rep.toFixed(1) + ' ms again, lift ' + r.lhole.toFixed(1) + ' ms hole / ' + r.skip.toFixed(1) + ' ms skipped';
+      assert.ok(Math.abs(n.hole) < 2 && Math.abs(n.lhole) < 2 && n.rep > -0.5 && n.rep < 3 && n.skip > -0.5 && n.skip < 3, 'phase ' + ph + ', dials matching: ' + f(n));
+      assert.ok(o.hole < -8 && o.rep > 45 && o.lhole > 8 && o.skip > 45, 'phase ' + ph + ', today\'s arithmetic reproduces the fault: ' + f(o));
+      assert.ok(Math.abs(z.hole) <= Math.abs(o.hole) + 0.1 && Math.abs(z.lhole) <= Math.abs(o.lhole) + 0.1 && Math.abs(z.rep) < Math.abs(o.rep) && Math.abs(z.skip) < Math.abs(o.skip), 'phase ' + ph + ', ?mutelag=0 is no worse than today: ' + f(z));
+    }
+    // wired to the dials, never learned
+    assert.match(html, /this\.post\(\{ op: 'engage', gen: this\._gen, at: VINYL\._handoverAt\(\) \}\);\s*VINYL\._mute\(true\);/);
+    assert.match(html, /this\.post\(this\.song\(\) \? \{ op: 'release', at: VINYL\._handoverAt\(\) \} : \{ op: 'release' \}\);\s*if \(this\.song\(\)\) VINYL\._mute\(false\);/);
+    assert.match(html, /_edgeOf\(d\)\{ return vinylSongEdge\(d\.a\.currentTime, d\.a\.playbackRate \|\| 1, IOS_TAP_LAG\); \}/);
+    assert.match(html, /_handoverAt\(\)\{ return AE\.ctx \? vinylHandoverAt\(AE\.ctx\.currentTime, IOS_MUTE_LAG\) : 0; \}/);
+    assert.match(html, /const m = \{ op: 'clock', at: this\._edgeOf\(d\), rate: d\.a\.playbackRate \|\| 1, hard: !!hard \};/, 'hard and soft clocks alike are led');
+  });
+  test('song tape: the let-go waits for the moment the unmute is heard, and a grab inside it re-takes the record without a dip', () => {
+    const SR = 48000, T = S.makeVinylSong(SR, new Int16Array(SR * 10).fill(16384), null, SR), L = [];
+    let now = 0;
+    const run = k => { for (let j = 0; j < k; j++){ const a = new Float32Array(128); S.vinylSongProcess(T, a, new Float32Array(128), 128, now); L.push(...a); now += 128 / SR; } };
+    S.vinylSongCommand(T, { op: 'clock', at: 2, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage', gen: 1, at: 0.012 });
+    run(20);
+    const i0 = Math.round(0.012 * SR);
+    assert.ok(L.slice(0, i0).every(v => v === 0) && L[i0] > 0 && L[i0 + 300] > 0.49, 'the tape waits for its moment, and opens on it, to the sample');
+    const ir = L.length, tr = now;
+    S.vinylSongCommand(T, { op: 'release', at: tr + 0.012 });
+    run(3);                                                     // 8 ms: still inside the wait
+    assert.ok(L.slice(ir).every(v => Math.abs(v - 0.5) < 1e-6), 'the let-go holds the level until its moment');
+    S.vinylSongCommand(T, { op: 'clock', at: 2.5, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage', gen: 2, at: now + 0.012 });
+    run(20);
+    assert.ok(L.slice(ir).every(v => v > 0.49) && T.engaged && T.gain === 1, 'a grab inside it: no dip, min ' + Math.min(...L.slice(ir)).toFixed(3));
+    S.vinylSongCommand(T, { op: 'release', at: now + 0.012 });
+    const ie = L.length; run(20);
+    let j = ie; while (j < L.length && L[j] > 0.5 - 1e-6) j++;
+    assert.ok(Math.abs(j - ie - 0.012 * SR) <= 1 && L.slice(j + 300).every(v => v === 0), 'and the next let-go fades out on its moment (a sample of the clock\'s rounding): ' + (j - ie) + ' samples');
+  });
   test('song tape: a slower deck moves the edge slower, and no tape is silence, not a crash', () => {
     const V = { S: S.makeVinylSong(sr, tape(tsr * 4), null, tsr), vinylSongProcess: S.vinylSongProcess };
     S.vinylSongCommand(V.S, { op: 'clock', at: 0, rate: 0.5, hard: true });
@@ -10748,8 +11099,29 @@ await Promise.all(pending);
     for (let i = 0; i < 8; i++) p.process([], [out]);
     assert.ok(Math.abs(frameOf(out[0][127]) - (tsr + 8 * 128 * tsr / sr)) < 8, 'it plays the song at the playhead');
     p.port.onmessage({ data: { op: 'eject' } });
-    p.process([], [out]);
-    assert.ok(out[0].every(v => v === 0), 'ejected: silence');
+    // engaged, an eject performs the release's fade first (it used to cut the tape dead), then lets the tape go
+    const tail = []; for (let i = 0; i < 4; i++){ p.process([], [out]); tail.push(...out[0]); }
+    let step = 0; for (let i = 1; i < tail.length; i++) step = Math.max(step, Math.abs(tail[i] - tail[i - 1]));
+    assert.ok(Math.abs(tail[0]) > 0.1 && step < 0.01, 'faded out, not cut: first ' + tail[0].toFixed(3) + ', worst step ' + step.toFixed(4));
+    assert.ok(tail.slice(-128).every(v => v === 0) && p.S === null, 'ejected: silence, and the tape let go');
+    /* THE BOOTH CLOSING drops the hand (a release timed to the unmute's moment)
+       and ejects in the same task: the eject waits for that fade */
+    const reg2 = {};
+    const setT = new Function('AudioWorkletProcessor', 'registerProcessor', 'sampleRate', 'var currentTime = 0;\n' + src + '\nreturn v => { currentTime = v; };')(AWP, (n, c) => { reg2[n] = c; }, sr);
+    const q = new reg2['mb8-vinyl-song'](), o2 = [new Float32Array(128), new Float32Array(128)], heard = [];
+    let t = 0;
+    const blk = k => { for (let i = 0; i < k; i++){ setT(t); q.process([], [o2]); heard.push(...o2[0]); t += 128 / sr; } };
+    q.port.onmessage({ data: { op: 'tape', L: tape(tsr * 2), R: null, sr: tsr } });
+    q.port.onmessage({ data: { op: 'clock', at: 1, rate: 1, hard: true } });
+    q.port.onmessage({ data: { op: 'engage' } });
+    blk(8);
+    const at = t + 0.012, h0 = heard.length;
+    q.port.onmessage({ data: { op: 'release', at } }); q.port.onmessage({ data: { op: 'eject' } });
+    blk(12);
+    const k0 = h0 + Math.round(0.012 * sr);
+    assert.ok(heard.slice(h0, k0 - 1).every(v => v > 0.7), 'the tape plays on to its moment');
+    let st2 = 0; for (let i = h0; i < heard.length; i++) st2 = Math.max(st2, Math.abs(heard[i] - heard[i - 1]));
+    assert.ok(st2 < 0.01 && heard.slice(-128).every(v => v === 0) && q.S === null, 'then fades out and is let go: worst step ' + st2.toFixed(4));
   });
   test('deck processor: a torn-down chain says bye, and the processor lets its rings go and stops running', () => {
     const src = S.vinylWorkletSource();
@@ -11337,6 +11709,41 @@ test('boothFaderKey: [ ] { } \\ by the character typed, through AltGr and Option
   for (const k of ['a', ' ', 'Escape', '(', '8', '', undefined]) assert.equal(S.boothFaderKey(k), null, String(k));
 });
 
+test('the chrome stays still between colour changes: the root accent is written only when it has moved, the booth glow never with the beat', () => {
+  /* Every write of a :root custom property recalculates the whole document's
+     style (650-800 elements, measured), and the booth glow drives a 70 px
+     blurred box-shadow on a 0.9 s transition: written every frame they cost
+     ~250 ms and ~200 ms of style work a second, the UI's steady jitter. */
+  const i0 = html.indexOf('accentAccum = (accentAccum || 0) + dt;'), i1 = html.indexOf('WAVE.accent = A;', i0);
+  assert.ok(i0 > 0 && i1 > i0, 'the accent block is in the frame loop');
+  const block = html.slice(i0, i1);
+  const writes = [];
+  const env = { dt: 1 / 60, accentAccum: 0, accentLast: null, A: [0, 0, 0], C: [0, 0, 0], ACCENT_STEP: 6,
+    document: { documentElement: { style: { setProperty: (k, v) => writes.push([k, v]) } } } };
+  const step = new Function('env', 'with (env) {' + block + '}');
+  const run = (secs, f) => { for (let t = 0; t < secs; t += env.dt){ const a = f(t); env.A = a[0]; env.C = a[1]; step(env); } };
+  // a palette at rest: one write, then nothing (it was five properties twelve times a second)
+  run(5, () => [[120, 40, 200], [30, 200, 180]]);
+  const atRest = writes.length;
+  assert.equal(atRest, 5, 'one batch of five properties for a palette that does not move: ' + atRest);
+  // a palette breathing by a unit or two (the music's live drift) waits for the settle, then lands
+  writes.length = 0;
+  run(5, t => [[120 + Math.round(Math.sin(t * 6)), 40, 200], [30, 200, 180]]);
+  assert.ok(writes.length / 5 <= 12, 'a one-unit wobble writes at most twice a second: ' + writes.length / 5 + ' batches in 5 s');
+  // a real glide (a key change, 100 units over 4 s) still follows: every ACCENT_STEP, never twelve a second
+  writes.length = 0; env.accentLast = [0, 0, 0, 0, 0, 0];
+  run(4, t => [[Math.round(25 * t), 0, 0], [0, 0, 0]]);
+  const batches = writes.length / 5;
+  assert.ok(batches >= 14 && batches <= 20, 'a 100-unit glide in 6-unit steps: ' + batches + ' batches');
+  // the booth glow: no beat in its value, written only when it changes, at most every 250 ms
+  const b0 = html.indexOf("const glow = `rgba(${gr},${gg},${gb},0.2)`"), b1 = html.indexOf('}\n    }', b0);
+  assert.ok(b0 > 0, 'the booth glow is a fixed-alpha colour');
+  const gw = html.slice(b0, b1);
+  assert.ok(!/beat/.test(gw), 'the glow never carries the beat');
+  assert.ok(/glow !== BOOTH\._glow/.test(gw) && /< 250/.test(gw), 'written on a change, at most four times a second');
+  assert.equal((html.match(/--booth-glow', `rgba/g) || []).length, 0, 'no other per-frame writer of the glow');
+});
+
 test('the booth wiring: held cues let go with the booth and the window, booth buttons keep their own Space, the rack and the platter hold off the ghost, SCRATCH pads take the keyboard', () => {
   const src = (a, b) => { const i = html.indexOf(a); assert.ok(i >= 0, 'anchor: ' + a); return html.slice(i, html.indexOf(b, i)); };
   // R15: a cue held as the booth closes or the window blurs is let go; the lift is not gated on the booth being open
@@ -11375,6 +11782,212 @@ test('the booth wiring: held cues let go with the booth and the window, booth bu
   assert.ok(sb.includes('h.script(key, { hold: false })') && sb.includes('ev.detail !== 0 || kAt()'), 'a bare click (AT activation) plays the pattern once, a key\'s own click never twice');
 });
 
+/* THE BOOTH CLOSING UNDER A HAND. Esc or D mid-drag hid the panel under a
+   gesture whose up never came, and its moves read the rect of a panel on its
+   way out: B's end to the band, a seek to the lanes and strips. The real
+   wiring, run on fake elements: a pointer target whose rect the test sets and
+   whose capture release raises its lostpointercapture at once (the strictest
+   browser), with stubs that record what the hand did. */
+const fakeTarget = (rect, log) => {
+  const on = {}, cap = new Set();
+  const t = {
+    rect, value: '0', style: {}, _drag: false, cap,
+    addEventListener(type, fn){ (on[type] = on[type] || []).push(fn); },
+    fire(type, ev){
+      const e = Object.assign({ pointerType: 'mouse', button: 0, pointerId: 1, clientX: 0, clientY: 0, timeStamp: 0, preventDefault(){} }, ev);
+      for (const fn of on[type] || []) fn(e);
+    },
+    getBoundingClientRect(){ return t.rect; },
+    setPointerCapture(id){ cap.add(id); },
+    hasPointerCapture(id){ return cap.has(id); },
+    releasePointerCapture(id){ if (!cap.delete(id)) return; if (log) log.push('release capture'); t.fire('lostpointercapture', { pointerId: id }); },
+    focus(){ if (log) log.push('focus'); },
+  };
+  return t;
+};
+const ZERO = { left: 0, top: 0, width: 0, height: 0 };
+test('the booth closing under the band: the handle freezes, the hand is let go of at once, a press on a closing booth is no hand, its input events are ignored', () => {
+  const src = html.slice(html.indexOf('function wireXfader(){'), html.indexOf('function wireFxRack(){'));
+  const pos = src.slice(src.indexOf('const posOf = ev => {'), src.indexOf('const recentre = () => {'));
+  assert.ok(pos.includes('if (!BOOTH.open) return null;') && pos.includes('if (!(r.width > XF_REACH * 2)) return null;') && !pos.includes('Math.max(1,'),
+    'posOf reads nothing on a closing booth or a 0 px rail');
+  const log = [], BAND = { left: 100, top: 0, width: 344, height: 44 };
+  const xf = fakeTarget(BAND, log);
+  let verdict = { act: 'hold', slot: -1 }, clock = 0;
+  const DECKS = {
+    fader: { x: 0, hand: false, glide: 0, curve: 'power', mode: 'rest' },
+    hand(){ log.push('hand'); },
+    faderGrab(x){ log.push('grab ' + x); this.fader.hand = true; if (x != null) this.fader.x = x; return true; },
+    faderMove(x){ log.push('move ' + x); if (this.fader.hand) this.fader.x = x; return true; },
+    faderRelease(){ log.push('fader release'); const was = this.fader.hand; this.fader.hand = false; return was ? verdict : { act: 'none', slot: -1 }; },
+  };
+  const BOOTH = { open: true, faderWhy: () => 'why', handDone(s){ log.push('handDone ' + s); }, nudgeFader(x){ log.push('nudge ' + x); } };
+  const ctx = { el: { xfader: xf }, BOOTH, DECKS, MIXER: { phase: 'idle', cancel(){} }, AE: { graphLive: true },
+    XF_REACH: 22, XF_DBL_REACH: S.XF_DBL_REACH, xfaderDoubleTap: S.xfaderDoubleTap, clamp01: S.clamp01,
+    performance: { now: () => (clock += 1000) }, toast: m => log.push('toast ' + m), directWhy: () => '', T: s => s, PERSIST: { poke(){} } };
+  vm.createContext(ctx);
+  vm.runInContext(src + '\nwireXfader();', ctx);
+  const at = f => 100 + 22 + f * 300;            // the rail: 344 px less the reach at both ends
+  xf.fire('pointerdown', { pointerId: 1, clientX: at(0.5) });
+  assert.ok(log.includes('grab 0.5') && xf.cap.has(1) && xf._drag, 'the hand takes the handle at 0.5: ' + log.join(', '));
+  xf.fire('pointermove', { pointerId: 1, clientX: at(0.6) });
+  assert.ok(Math.abs(DECKS.fader.x - 0.6) < 1e-9, 'a move on the open booth moves it');
+  BOOTH.open = false;                            // Esc: boothOut plays, the band still drawn
+  xf.fire('pointermove', { pointerId: 1, clientX: at(0.2) });
+  assert.ok(Math.abs(DECKS.fader.x - 0.6) < 1e-9, 'the closing animation freezes the handle: ' + DECKS.fader.x);
+  BOOTH.open = true; xf.rect = ZERO;             // …and a 0 px rail (display:none) is no rail: the old floor read it as B's end
+  xf.fire('pointermove', { pointerId: 1, clientX: 300 });
+  assert.ok(Math.abs(DECKS.fader.x - 0.6) < 1e-9, 'a 0 px rect is not B\'s end: ' + DECKS.fader.x);
+  // the close's let-go: synchronous, the state cleared before the capture goes, released once
+  log.length = 0;
+  const v = BOOTH._xfLetGo();
+  assert.equal(v.act, 'hold', 'the verdict is handed to the close');
+  assert.ok(!DECKS.fader.hand && !xf._drag && !xf.cap.has(1), 'fader.hand is false at once, the capture gone');
+  assert.deepEqual(log, ['fader release', 'release capture'], 'one release, before the capture went (the lostpointercapture it raised found nothing)');
+  xf.rect = BAND;
+  xf.fire('pointermove', { pointerId: 1, clientX: at(0.9) }); xf.fire('pointerup', { pointerId: 1, clientX: at(0.9) });
+  assert.ok(Math.abs(DECKS.fader.x - 0.6) < 1e-9 && log.length === 2, 'the gone hand\'s moves and up do nothing: ' + log.join(', '));
+  assert.deepEqual({ ...BOOTH._xfLetGo() }, { act: 'none', slot: -1 }, 'nothing held, nothing to let go');
+  verdict = { act: 'commit', slot: 1 };
+  xf.fire('pointerdown', { pointerId: 2, clientX: at(1) });
+  log.length = 0; BOOTH._xfLetGo();
+  assert.ok(log.includes('handDone 1'), 'a commit at the close is the hand\'s done, as any let-go\'s');
+  // a press on a closing booth is no hand: no focus, no DECKS.hand, no grab, no capture
+  BOOTH.open = false; log.length = 0;
+  xf.fire('pointerdown', { pointerId: 3, clientX: at(0.3) });
+  assert.deepEqual(log, [], 'a press in the closing animation does nothing: ' + log.join(', '));
+  assert.ok(!xf.cap.has(3));
+  // the backstop: a capture lost without an up is a let-go
+  BOOTH.open = true; verdict = { act: 'hold', slot: -1 };
+  xf.fire('pointerdown', { pointerId: 4, clientX: at(0.4) });
+  log.length = 0;
+  xf.fire('lostpointercapture', { pointerId: 4 });
+  assert.ok(log.includes('fader release') && !DECKS.fader.hand && !xf._drag, 'lostpointercapture lets go: ' + log.join(', '));
+  // the band's own input events (a touch Chromium's native range, still tracking the finger): never on a closing booth
+  log.length = 0; xf._v = 400; xf.value = '900';
+  BOOTH.open = false; xf.fire('input', {});
+  assert.ok(log.length === 0 && xf._v === -1, 'no nudge after the close, and the band\'s value is repainted on the next frame: ' + log.join(', '));
+  BOOTH.open = true; xf.fire('input', {});
+  assert.deepEqual(log, ['nudge 0.9'], 'assistive tech still steps an open band');
+});
+test('the booth closing under a lane or a platter: no seek, no grab, and the close lets both go', () => {
+  const src = html.slice(html.indexOf('function wireBoothScrub(){'), html.indexOf('/* THE DECK TRANSPORT, wired.'));
+  const log = [], CV = { left: 0, top: 0, width: 400, height: 200 };
+  const cv = fakeTarget(CV);
+  const deckA = { a: { set currentTime(v){ log.push('seek ' + v.toFixed(1)); }, get currentTime(){ return 0; } } };
+  const hand = { grab(){ log.push('grab'); return true; }, move(){ log.push('scratch'); }, lift(){ log.push('lift'); }, nudge: () => true, why: () => '' };
+  const BOOTH = { open: true, _laneA: { deck: deckA, slot: 0, x: 0, y: 100, w: 400, h: 40, dur: 200 }, _laneB: null, _jogA: { cx: 80, cy: 50, r: 40 }, _jogB: null };
+  const FX = { _scrubbing: null, _seek(d, to){ log.push('press seek ' + to.toFixed(1)); }, hand(){} };
+  const ctx = { el: { boothCv: cv }, window: {}, BOOTH, FX, DECKS: { focus: 0, hand(){} }, VINYL: { for: () => hand, _cursor(){ log.push('cursor'); } },
+    clamp01: S.clamp01, performance: { now: () => 0 }, toast(){}, mediaSessionPosition: () => log.push('media') };
+  vm.createContext(ctx);
+  vm.runInContext(src + '\nwireBoothScrub();', ctx);
+  cv.fire('pointerdown', { pointerId: 1, clientX: 200, clientY: 120 });
+  cv.fire('pointermove', { pointerId: 1, clientX: 100, clientY: 120 });
+  assert.ok(log.includes('press seek 100.0') && log.includes('seek 50.0') && FX._scrubbing === deckA && cv.cap.has(1), 'lane A held on the open booth seeks: ' + log.join(', '));
+  log.length = 0;
+  BOOTH.open = false;                            // Esc: boothOut, the canvas still drawn
+  cv.fire('pointermove', { pointerId: 1, clientX: 300, clientY: 120 });
+  BOOTH.open = true; cv.rect = ZERO;             // …and a 0 px canvas
+  cv.fire('pointermove', { pointerId: 1, clientX: 300, clientY: 120 });
+  assert.deepEqual(log, [], 'no seek of the record on air from a closing or hidden booth: ' + log.join(', '));
+  cv.rect = CV;
+  BOOTH._scrubLetGo();
+  assert.ok(FX._scrubbing === null && !cv.cap.has(1) && log.includes('media'), 'the close lets the lane go: the loop re-latch freed, the capture gone');
+  log.length = 0;
+  cv.fire('pointermove', { pointerId: 1, clientX: 300, clientY: 120 });
+  assert.deepEqual(log, [], 'the gone hand\'s moves seek nothing');
+  // a platter pressed in the close animation, or on a 0 px canvas, is not grabbed (VINYL.drop() has let the record go)
+  BOOTH.open = false;
+  cv.fire('pointerdown', { pointerId: 2, clientX: 80, clientY: 50, pointerType: 'touch' });
+  cv.fire('pointermove', { pointerId: 2, clientX: 90, clientY: 50, pointerType: 'touch' });
+  BOOTH.open = true; cv.rect = ZERO;
+  cv.fire('pointerdown', { pointerId: 3, clientX: 80, clientY: 50, pointerType: 'touch' });
+  assert.deepEqual(log, [], 'no grab, no scratch: ' + log.join(', '));
+  assert.ok(!cv.cap.has(2) && !cv.cap.has(3));
+  // a platter held as the booth closes: the jog is forgotten and its capture released; the lift is VINYL.drop()'s
+  cv.rect = CV;
+  cv.fire('pointerdown', { pointerId: 4, clientX: 80, clientY: 50, pointerType: 'touch' });
+  cv.fire('pointermove', { pointerId: 4, clientX: 90, clientY: 50, pointerType: 'touch' });
+  assert.deepEqual(log, ['grab', 'scratch']);
+  log.length = 0;
+  BOOTH._scrubLetGo();
+  cv.fire('pointermove', { pointerId: 4, clientX: 100, clientY: 50, pointerType: 'touch' });
+  assert.ok(!cv.cap.has(4) && !log.includes('scratch') && !log.includes('lift') && log.includes('cursor'), log.join(', '));
+});
+test('the booth closing under a wave strip: a held scrub stops seeking, a press in the animation grabs nothing, DECKWAVE.letGo forgets the hand', () => {
+  const src = html.slice(html.indexOf('function wireDeckWave(){'), html.indexOf('const XF_REACH = 22;'));
+  const log = [], CV = { left: 0, top: 0, width: 400, height: 140 };
+  const cv = fakeTarget(CV);
+  const mk = () => ({ a: { duration: 200, _t: 50, get currentTime(){ return this._t; }, set currentTime(v){ log.push('seek'); this._t = v; } } });
+  let mode = 'scrub', clock = 0;
+  const DECKWAVE = { zoom: 0, ZOOMS: [1, 2, 4], setZoom(z){ this.zoom = z; }, _geom: { sh: 60, yB: 70, w: 400, ppsA: 50, ppsB: 50 }, stripModeOf: () => mode, toggleStripMode(){} };
+  const line = { grabLine(){ log.push('grab line'); return true; }, moveLine(){ log.push('scratch'); }, lift(){ log.push('lift'); } };
+  const BOOTH = { open: true };
+  const ctx = { el: { boothWave: cv }, BOOTH, DECKWAVE, AE: { active: 0, decks: [mk(), mk()] }, DECKS: { focus: 0, hand(){}, track: () => ({}) },
+    MIXER: { phase: 'idle', cueing: () => false, _uncue(){} }, FX: { hand(){} }, VINYL: { for: () => line },
+    performance: { now: () => (clock += 1000) }, mediaSessionPosition: () => log.push('media') };
+  vm.createContext(ctx);
+  vm.runInContext(src + '\nwireDeckWave();', ctx);
+  cv.fire('pointerdown', { pointerId: 1, clientX: 200, clientY: 30 });
+  cv.fire('pointermove', { pointerId: 1, clientX: 190, clientY: 30 });
+  assert.deepEqual(log, ['seek'], 'a scrub strip held on the open booth seeks');
+  log.length = 0;
+  BOOTH.open = false;
+  cv.fire('pointermove', { pointerId: 1, clientX: 180, clientY: 30 });
+  BOOTH.open = true; cv.rect = ZERO;
+  cv.fire('pointermove', { pointerId: 1, clientX: 3, clientY: 30 });
+  assert.deepEqual(log, [], 'no seek from a closing or hidden booth (the scrub\'s move has no y to miss): ' + log.join(', '));
+  cv.rect = CV;
+  DECKWAVE.letGo();
+  cv.fire('pointermove', { pointerId: 1, clientX: 150, clientY: 30 });
+  assert.ok(!cv.cap.has(1) && !log.includes('seek') && log.includes('media'), 'let go: the capture gone, the next move seeks nothing · ' + log.join(', '));
+  // a press in the close animation grabs nothing and keeps no pointer
+  mode = 'scratch'; log.length = 0;
+  BOOTH.open = false;
+  cv.fire('pointerdown', { pointerId: 2, clientX: 200, clientY: 30 });
+  BOOTH.open = true;
+  cv.fire('pointermove', { pointerId: 2, clientX: 180, clientY: 30 });
+  assert.deepEqual(log, [], 'a press on a closing booth grabs nothing: ' + log.join(', '));
+  assert.ok(!cv.cap.has(2));
+  // a record held on the line as the booth closes is forgotten, not lifted (VINYL.drop() is next in the close)
+  cv.fire('pointerdown', { pointerId: 3, clientX: 200, clientY: 30 });
+  assert.deepEqual(log, ['grab line']);
+  log.length = 0;
+  DECKWAVE.letGo();
+  cv.fire('pointermove', { pointerId: 3, clientX: 150, clientY: 30 });
+  assert.ok(!cv.cap.has(3), 'the capture released');
+  assert.deepEqual(log, [], 'no lift, no scratch after the let-go: ' + log.join(', '));
+});
+test('BOOTH.toggle(false): the three let-gos come before the panel hides, and a blend left held is said', () => {
+  const b0 = html.indexOf('const BOOTH = {'), t0 = html.indexOf('  toggle(on){', b0), t1 = html.indexOf('\n  keyRGB(tr){', t0);
+  const log = [], toasts = [];
+  const cls = name => ({ add: c => log.push(name + ' +' + c), remove: c => log.push(name + ' -' + c), toggle(){} });
+  const el = { booth: { classList: cls('booth') }, chipBooth: { classList: cls('chip') } };
+  const DECKWAVE = { letGo: () => log.push('wave let-go'), _tiles: { clear(){} } };
+  const VINYL = { drop: () => log.push('vinyl drop'), ejectSong(){}, songMode: () => false, install(){} };
+  const T = (s, o) => s.replace(/\{(\w+)\}/g, (m, k) => o[k]);
+  const make = new Function('el', 'STAGE', 'DECKWAVE', 'VINYL', 'IOS_GRAPH', 'DECKROUTE', 'toast', 'T', 'DECKS', 'clamp01', 'document', 'setTimeout', 'clearTimeout',
+    'return {' + html.slice(t0, t1) + '};');
+  const run = verdict => {
+    log.length = 0; toasts.length = 0;
+    const B = make(el, { desk: false }, DECKWAVE, VINYL, false, {}, m => toasts.push(m), T, { fader: { x: 0.42 } }, S.clamp01,
+      { body: { classList: { toggle(){} } } }, () => 0, () => {});
+    Object.assign(B, { open: true, _fxWired: true, releaseCues: () => log.push('cues'),
+      _xfLetGo: () => { log.push('fader let-go'); return verdict; }, _scrubLetGo: () => log.push('scrub let-go') });
+    B.toggle(false);
+    return B;
+  };
+  const B = run({ act: 'hold', slot: -1 });
+  const hide = log.indexOf('booth -open');
+  assert.ok(hide > 0 && !B.open, log.join(', '));
+  for (const g of ['fader let-go', 'scrub let-go', 'wave let-go'])
+    assert.ok(log.indexOf(g) >= 0 && log.indexOf(g) < hide, g + ' before the panel hides: ' + log.join(', '));
+  assert.ok(log.indexOf('cues') > hide && log.indexOf('vinyl drop') > log.indexOf('cues'), 'the close\'s own steps keep their place');
+  assert.equal(toasts.length, 1, 'a held blend is said');
+  assert.ok(toasts[0].startsWith('Booth closed with the fader held at 42% to B'), toasts[0]);
+  for (const act of ['commit', 'none', 'abort']){ run({ act, slot: 1 }); assert.equal(toasts.length, 0, act + ' says nothing'); }
+});
 test('i18n: the VINYL and SCRATCH bank tooltips are keys in every pack', () => {
   const S1 = "Scratch — baby, chirp, transform, stab, flare, crab: the strokes, on the beat; CUT holds the fader's cut curve, FINE halves the hand";
   const V1 = 'Vinyl — scratch the platter, brake, backspin, reverse; slip or hold; QUANT lands a let-go record on the beat';
@@ -13501,6 +14114,127 @@ test('stayPutRule: the element-direct contract unchanged; under the graph only h
   assert.equal(S.stayPutRule({ ...b, graph: true, hidden: true }), true, 'hidden: no cross-deck start behind a lock');
   assert.equal(S.stayPutRule({ ...b, graph: true, otherPrimed: false }), true, 'an unblessed deck is never started from a timer');
 });
+test('pressGate: a hidden track change ejects only; the show presses; a closed booth, the graph or the same record presses nothing', () => {
+  const b = { hidden: false, boothOpen: true, songMode: true, keyChanged: true };
+  assert.equal(S.pressGate(b), 'press', 'visible, booth open, song mode, a new record');
+  assert.equal(S.pressGate({ ...b, hidden: true }), 'eject-only', 'hidden: the old tape goes, nothing is decoded behind the lock');
+  assert.equal(S.pressGate({ ...b, hidden: true, keyChanged: false }), 'none', 'hidden, same record: the tape is kept');
+  assert.equal(S.pressGate({ ...b, keyChanged: false }), 'none', 'the record pressed is the record playing');
+  assert.equal(S.pressGate({ ...b, boothOpen: false }), 'none', 'booth closed: its close already ejected');
+  assert.equal(S.pressGate({ ...b, boothOpen: false, hidden: true }), 'none');
+  assert.equal(S.pressGate({ ...b, songMode: false }), 'none', 'the graph: the platters have the decks');
+  assert.equal(S.pressGate({ ...b, songMode: false, hidden: true }), 'none');
+});
+/* THE SONG TAPE BEHIND A LOCK, driven: VINYL.pressSong, _pressLater and
+   ejectSong sliced out of the page and run on stubs (a fetch and a decode
+   that can be held open), so what a locked iPhone does on a track change is
+   what this reads — not a copy of it. */
+function pressRig(){
+  const src = html.slice(html.indexOf('  pressSong(){'), html.indexOf('  _clock(hard){'));   // pressSong, _pressLater, ejectSong: everything up to the tape's clock
+  const log = { fetched: [], decoded: [], posts: [], timers: [], drops: 0 };
+  const ranges = { length: 1, start: () => 0, end: () => 200 };
+  const deck = { a: { duration: 200, currentTime: 10, buffered: ranges } };
+  const hold = () => { let open; const p = new Promise(r => { open = r; }); return { p, open }; };
+  const env = {
+    pressGate: S.pressGate, seamBuffered: S.seamBuffered, vinylSongRate: S.vinylSongRate, VINYL_SONG_LOW_SR: S.VINYL_SONG_LOW_SR, vinylToTape: S.vinylToTape,
+    IS_IOS: true, navigator: {}, document: { hidden: false }, BOOTH: { open: true }, FXPADS: { paint(){} },
+    player: { cur: 0, tracks: [{ url: 'a.mp3', duration: 200 }, { url: 'b.mp3', duration: 200 }] },
+    activeDeck: () => deck, AE: { ctx: null }, _peaksChain: Promise.resolve(),
+    gateBytes: null, gateDecode: null,
+    BYTES: { get: async url => { log.fetched.push(url); if (env.gateBytes) await env.gateBytes.p; return new ArrayBuffer(16); } },
+    window: { __mb8VinylSong: null, OfflineAudioContext: class {
+      constructor(c, n, sr){ this.sr = sr; }
+      async decodeAudioData(){ log.decoded.push(this.sr); if (env.gateDecode) await env.gateDecode.p;
+        const sr = this.sr; return { numberOfChannels: 1, sampleRate: sr, getChannelData: () => new Float32Array(sr) }; }
+    } },
+    setTimeout: (f, ms) => { log.timers.push(ms); return log.timers.length; }, clearTimeout: () => {},
+  };
+  const V = new Function('env', 'with (env) { return {\n' + src + '\n}; }')(env);
+  Object.assign(V, {
+    _pressT: null, _song: null,
+    songNode: { port: { postMessage: m => log.posts.push(m.op) } },
+    canSong: () => true, songMode: () => true, drop(){ log.drops++; }, async _seatSong(){},
+    _songKey(){ const t = env.player.tracks[env.player.cur]; return t ? t.url : ''; },
+  });
+  const settle = async () => { for (let i = 0; i < 4; i++) await env._peaksChain; };
+  return { V, env, log, hold, settle };
+}
+test('pressSong behind a lock: a hidden track change ejects only (no fetch, no decode, no retry); the show presses it; a press queued before the hide decodes nothing', async () => {
+  const { V, env, log, hold, settle } = pressRig();
+  V.pressSong(); await settle();
+  assert.deepEqual(log.fetched, ['a.mp3'], 'visible: the record is pressed');
+  assert.equal(V._song.state, 'ready'); assert.deepEqual(log.posts, ['tape']);
+  // the phone locks; the record runs out and the next one plays
+  env.document.hidden = true; env.player.cur = 1;
+  V.pressSong(); await settle();
+  assert.equal(V._song, null, 'the old record\'s tape is let go…');
+  assert.deepEqual(log.posts, ['tape', 'eject'], '…and the processor is told');
+  assert.equal(env.window.__mb8VinylSong, null);
+  assert.deepEqual(log.fetched, ['a.mp3'], 'nothing fetched behind the lock');
+  assert.equal(log.decoded.length, 1, 'nothing decoded behind the lock');
+  assert.deepEqual(log.timers, [], 'no retry armed behind the lock');
+  V.pressSong(); await settle();
+  assert.deepEqual(log.posts, ['tape', 'eject'], 'a second hidden call does nothing');
+  // the show presses the record now playing; again, with it current, is a no-op
+  env.document.hidden = false;
+  V.pressSong(); await settle();
+  assert.deepEqual(log.fetched, ['a.mp3', 'b.mp3'], 'the show presses the new record');
+  assert.equal(V._song.key, 'b.mp3'); assert.equal(V._song.state, 'ready');
+  V.pressSong(); await settle();
+  assert.deepEqual(log.fetched, ['a.mp3', 'b.mp3'], 'the record pressed is current: nothing more');
+  // a press queued on the chain before the hide, whose turn comes behind the lock
+  const busy = hold(); env._peaksChain = busy.p;
+  env.player.cur = 0; V.pressSong();
+  assert.equal(V._song.state, 'loading', 'queued behind the waveform decoder');
+  env.document.hidden = true; busy.open(); await settle();
+  assert.deepEqual(log.fetched, ['a.mp3', 'b.mp3'], 'its turn came hidden: not fetched');
+  assert.equal(log.decoded.length, 2, '…not decoded');
+  assert.equal(V._song, null, '…let go, so the show presses it afresh');
+  env.document.hidden = false; V.pressSong(); await settle();
+  assert.equal(V._song.key, 'a.mp3'); assert.equal(V._song.state, 'ready');
+  // …and one whose bytes arrive behind the lock
+  env.gateBytes = hold(); env.player.cur = 1; V.pressSong(); await Promise.resolve(); await Promise.resolve();
+  env.document.hidden = true; env.gateBytes.open(); env.gateBytes = null; await settle();
+  assert.equal(log.decoded.length, 3, 'its bytes came hidden: not decoded');
+  assert.equal(V._song, null);
+});
+test('_pressLater: no retry while hidden or with the booth closed; a decode in flight at the hide lands and is kept', async () => {
+  const { V, env, log, hold, settle } = pressRig();
+  V._pressLater(); assert.deepEqual(log.timers, [5000], 'visible, booth open: asked again in 5 s');
+  env.document.hidden = true; V._pressLater();
+  assert.deepEqual(log.timers, [5000], 'hidden: no retry');
+  env.document.hidden = false; env.BOOTH.open = false; V._pressLater();
+  assert.deepEqual(log.timers, [5000], 'booth closed: no retry');
+  env.BOOTH.open = true;
+  // the length not yet known: visible it retries, hidden it never gets that far
+  const dur = env.player.tracks[0].duration; env.player.tracks[0].duration = 0; const ad = env.activeDeck().a; ad.duration = NaN;
+  V.pressSong(); assert.deepEqual(log.timers, [5000, 5000], 'visible: the press is put off, not dropped');
+  V._song = null; env.document.hidden = true; V.pressSong();
+  assert.deepEqual(log.timers, [5000, 5000], 'hidden: no retry from pressSong either');
+  env.document.hidden = false; env.player.tracks[0].duration = dur; ad.duration = 200;
+  // a decode already running when the page hides cannot be stopped: its tape lands and is kept
+  env.gateDecode = hold(); V.pressSong();
+  for (let i = 0; i < 8 && !log.decoded.length; i++) await Promise.resolve();
+  assert.equal(log.decoded.length, 1, 'the decode is under way');
+  env.document.hidden = true; env.gateDecode.open(); await settle();
+  assert.equal(V._song.state, 'ready', 'a decode in flight at the hide lands');
+  assert.deepEqual(log.posts, ['tape'], '…and its tape is kept');
+  assert.deepEqual(env.window.__mb8VinylSong && env.window.__mb8VinylSong.key, 'a.mp3');
+});
+test('the hide releases the press retry and the tiles, never the tape or the details; the show re-presses; the eject comes before the hidden return', () => {
+  const ps = html.slice(html.indexOf('  pressSong(){'), html.indexOf('  _pressLater(){'));
+  const ej = ps.indexOf('if (this._song) this.ejectSong();'), hid = ps.indexOf("if (gate === 'eject-only') return;");
+  assert.ok(ej > 0 && hid > ej, 'pressSong lets the old tape go before a hidden page returns (else a stale tape is held under the old key)');
+  assert.ok(ps.includes('pressGate({ hidden: document.hidden, boothOpen: typeof BOOTH !== \'undefined\' && BOOTH.open, songMode: this.songMode(),'), 'pressSong asks the tested gate');
+  const pl = html.slice(html.indexOf('  _pressLater(){'), html.indexOf('  ejectSong(){'));
+  assert.ok(/pressGate\(\{ hidden: document\.hidden, boothOpen:[^}]*\}\) === 'press'\)\s*this\._pressT = setTimeout/.test(pl), '_pressLater arms only where the gate would press');
+  const v0 = html.indexOf("document.addEventListener('visibilitychange', () => {\n  if (document.hidden){\n    if (VINYL.songMode() || IS_IOS){");
+  assert.ok(v0 > 0, 'the platter\'s hide listener');
+  const vis = html.slice(v0, html.indexOf('\n});', v0));
+  assert.ok(vis.includes('VINYL.drop();') && vis.includes('clearTimeout(VINYL._pressT); VINYL._pressT = null;') && vis.includes('DECKWAVE._tiles.clear();'), 'hidden: the platter lets go, the retry and the tiles go');
+  assert.ok(!/ejectSong|_trim/.test(vis), 'never the tape (a peek would cost a re-decode) nor the details (decoded again)');
+  assert.ok(/\} else if \(typeof BOOTH !== 'undefined' && BOOTH\.open && VINYL\.songMode\(\)\) VINYL\.pressSong\(\);$/.test(vis), 'shown: an open booth presses the record now playing');
+});
 test('sentinelTrip: only 2-10 s after a load, only an advancing open deck, under the floor long enough for what the record says', () => {
   const b = { rms: 0, gainProduct: 1, sinceLoad: 5, quietFor: 3, sectionEnergy: 0.6, advancing: true, gateOpen: true, muted: false };
   assert.equal(S.sentinelTrip(b), true);
@@ -13589,7 +14323,7 @@ test('the iPhone hand-back keeps its raise: no seam finish or take trim writes t
 });
 test('the route in the player: gated, opt-in, and today\'s code wherever it is not on', () => {
   assert.ok(html.includes('const IOS_GRAPH_DEFAULT = false;'), 'A4: the route ships off');
-  const boothToggle = html.slice(html.indexOf('const BOOTH = {'), html.indexOf('const BOOTH = {') + 2500);
+  const b0 = html.indexOf('const BOOTH = {'), boothToggle = html.slice(b0, html.indexOf('\n  keyRGB(tr){', b0));   // the whole of toggle(), however long its close grows
   assert.ok(boothToggle.includes('if (IOS_GRAPH) DECKROUTE.boothOpened();\n      else if (VINYL.songMode()) VINYL.pressSong();'), 'the booth takes the decks only where the gate is open, today\'s song tape otherwise');
   assert.ok(boothToggle.includes('if (IOS_GRAPH) DECKROUTE.boothClosed();'), '…and gives them back on close');
   assert.ok(html.includes("return !!(IS_IOS && !IOS_GRAPH && !AE.graphLive && AE.ctx"), 'no song tape where the route can run');
@@ -13652,6 +14386,11 @@ test('photosensitivity: the notice is on the first-run card and in the help', ()
   assert.ok(/<b>Photosensitivity\.<\/b>/.test(html), 'help carries the notice');
 });
 
+/* SETTLE EVERY ASYNC TEST BEFORE THE TOTALS, not only those written above the
+   mid-file await. One written below it printed its FAIL after the summary
+   line, and the exit code had already been read as 0: a red async test went
+   green. */
+await Promise.all(pending);
 console.log(`\n${passed} passed, ${failed} failed`);
 /* AND SAY SO IN THE EXIT CODE. Without this the suite printed its failures
    and exited 0, so `node tests/player.test.mjs` — the whole of the `unit`

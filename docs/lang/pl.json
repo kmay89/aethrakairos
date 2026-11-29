@@ -1953,6 +1953,7 @@
  "cued · PLAY to audition": "przygotowany · PLAY, by odsłuchać",
  "empty — LOAD a pick, or a pad": "pusty — LOAD wybór albo pad",
  "fader {pct}% to B": "crossfader {pct}% w stronę B",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "Kabina zamknięta, crossfader zatrzymany na {pct}% w stronę B — miks zostaje tam, gdzie zostawiła go twoja ręka, dopóki AUTO w kabinie go nie przejmie",
  "loaded · cued at {time}": "wczytany · przygotowany na {time}",
  "nothing to cue — LOAD a pick, or a pad": "nie ma czego ustawić — LOAD wybór albo pad",
  "nothing to play — LOAD a pick, or a pad": "nie ma czego odtworzyć — LOAD wybór albo pad",

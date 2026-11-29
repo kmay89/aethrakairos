@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "큐됨 · PLAY로 미리 듣기",
  "empty — LOAD a pick, or a pad": "비어 있음 — LOAD로 선곡하거나, 패드를",
  "fader {pct}% to B": "페이더 B 쪽 {pct}%",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "페이더를 B 쪽 {pct}%에 둔 채 부스를 닫았어요 — 부스의 AUTO가 다시 가져갈 때까지 믹스는 손이 놓은 자리에 머물러요",
  "loaded · cued at {time}": "불러옴 · {time}에 큐",
  "nothing to cue — LOAD a pick, or a pad": "큐할 게 없어요 — LOAD로 선곡하거나, 패드를",
  "nothing to play — LOAD a pick, or a pad": "재생할 게 없어요 — LOAD로 선곡하거나, 패드를",

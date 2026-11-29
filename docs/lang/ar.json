@@ -1951,6 +1951,7 @@
  "cued · PLAY to audition": "مجهَّز · PLAY للاستماع",
  "empty — LOAD a pick, or a pad": "فارغة — LOAD اختيارًا، أو لوحة",
  "fader {pct}% to B": "الفيدر {pct}% نحو B",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "أُغلقت الكابينة والفيدر ثابت عند {pct}% نحو B — يبقى المزج حيث تركته يدك حتى يستعيده «تلقائي» في الكابينة",
  "loaded · cued at {time}": "محمَّل · مجهَّز عند {time}",
  "nothing to cue — LOAD a pick, or a pad": "لا شيء للـ cue — LOAD اختيارًا، أو لوحة",
  "nothing to play — LOAD a pick, or a pad": "لا شيء للتشغيل — LOAD اختيارًا، أو لوحة",

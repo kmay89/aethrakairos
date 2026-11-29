@@ -157,6 +157,7 @@ await page.evaluate(() => {
  * incoming track's entry is quiet — so the probe reports the whole curve. */
 await page.evaluate(() => {
   window.__seam = { rms: [], seamAt: null, bAtSeam: null, bMoved: null, bLate: null };
+  window.__pp = { n: 0, bRes: 0, aLock: 0 };
   const install = () => {
     if (!AE.ctx || !AE.master || window.__seam.tap) return;
     const an = AE.ctx.createAnalyser();
@@ -172,6 +173,10 @@ await page.evaluate(() => {
         const a = MIXER.outDeck, b = AE.decks[AE.active];
         window.__seam.rms.push({ t: AE.ctx.currentTime, r: Math.sqrt(s / buf.length),
           b: b ? b.a.currentTime : 0, bp: b ? b.a.paused : true });
+        // the blend's pitch modes, every read of a running 1× beatmix (see ppGate)
+        if (MIXER.phase === 'running' && a && b && MIXER.plan && MIXER.plan.type === 'beatmix' && SPEED.rate === 1 && SPEED.keyLock){
+          const w = window.__pp; w.n++; if (b.a.preservesPitch === false) w.bRes++; if (a.a.preservesPitch === true) w.aLock++;
+        }
         if (window.__seam.rms.length > 20000) window.__seam.rms.shift();
       }
     };
@@ -264,6 +269,7 @@ async function measureSeam(title, before, warmFirst){
   const base = await page.evaluate(() => {
     Object.assign(window.__seam, { seamAt: null, bAtSeam: null, bMoved: null, bLate: null });
     Object.assign(window.__cueWatch, { n: 0, maxGain: 0, maxFader: 0, onAir: 0 });
+    window.__pp = { n: 0, bRes: 0, aLock: 0 };
     return { done: window.__mixCompleted || 0, cued: window.__mixCued || 0, flips: window.__flips, sys: window.__sysPauses };
   });
   const started = await page.evaluate(t => {
@@ -328,7 +334,7 @@ async function measureSeam(title, before, warmFirst){
       if (x.r < 1e-4) zero++;
     }
     return { bins: bins.map(b => b.n ? b.sum / b.n : null), zero, n: win.length,
-      bMoved: s.bMoved, bLate: s.bLate, phase: window.__mixPhaseErrMs, fired: s.fired };
+      bMoved: s.bMoved, bLate: s.bLate, phase: window.__mixPhaseErrMs, fired: s.fired, pp: Object.assign({}, window.__pp) };
   }, plan.seconds);
   /* A DECLINING ENVELOPE IS NOT AUTOMATICALLY A HOLE. If the incoming track is
    * simply quieter than the outgoing one, a correct equal-power crossfade lands
@@ -380,6 +386,19 @@ function blendGates(s, tag){
   R(tag + 'the output never drops to silence mid-seam', s.m.zero === 0, s.m.zero + ' silent frames');
 }
 
+/* THE BLEND RIDES VINYL — every seam, cued or not. At the listener's 1× with
+ * key lock on, the incoming deck resamples for the whole blend (the stretcher
+ * smears each transient up to ±15 ms off its reported time) and the record on
+ * air keeps its lock. fire() used to write B's lock before the seam existed —
+ * a call that found nothing and wrote nothing — so every UNCUED beatmix rode
+ * the stretcher (sync_trace: 15-19 ms of true flam); only the cue's own path
+ * resampled. */
+function ppGate(s, tag){
+  const p = s.m.pp;
+  R(tag + 'the blend rides the resampler: B unlocked, the record on air locked, every running read',
+    p.n > 0 && p.bRes === p.n && p.aLock === p.n, `${p.bRes} of ${p.n} reads resampled · A locked ${p.aLock} of ${p.n}`);
+}
+
 // ---- SEAM 1 · alpha → beta: the pair with NO runway (beta enters 0.50 s in)
 const s1 = await measureSeam('beta', 3);
 if (!s1){ console.log('fixture is missing alpha/beta — rebuild it'); await browser.close(); server.close(); process.exit(1); }
@@ -399,6 +418,7 @@ R('no runway, no cue: beta enters at its first downbeat and keeps the old park',
   s1.park.cueAt == null && s1.cue.cued === 0, 'park ' + (s1.park.seekTo != null ? s1.park.seekTo.toFixed(2) : '--') + ' s · cued ' + s1.cue.cued);
 O('with no runway, the incoming deck is rolling before the blend can be heard', rolledInTime(s1), rollWord(s1, false));
 blendGates(s1, '');
+ppGate(s1, '');
 /* THE GATE THIS TOOL WAS BUILT TO EARN. This read 114-119 ms with the renderer
  * running — a quarter beat at 124 bpm, the audible flam behind the "glitch in
  * the auto mix" — because the seam was PLACED by the animation loop: B was
@@ -537,6 +557,7 @@ R('…and the seam fired ON the cue: no placement seek, no play(), B on the grid
      : 'the seam took the placement path' + (s2.cue.uncued ? ' (last let go: ' + s2.cue.uncued + ')' : ''));
 R('the incoming deck is rolling before the blend can be heard', rolledInTime(s2) && s2.cue.cued === 1, rollWord(s2, !!f2));
 blendGates(s2, 'cued: ');
+ppGate(s2, 'cued: ');
 R('cued: the beat lock holds inside its 40 ms contract', s2.m.phase != null && s2.m.phase < 40,
   s2.m.phase == null ? 'not measured' : s2.m.phase.toFixed(1) + ' ms');
 await walkHome('cued: ');
@@ -561,6 +582,7 @@ R('a cue that reads as stalled at fire: let go, and the seam placed B the old wa
 R('…the transport never blinked: no paused frame, no pause the system did not make',
   s1.cue.flips + s2.cue.flips + s3.cue.flips === 0 && s1.cue.sys + s2.cue.sys + s3.cue.sys === 0,
   `paused frames ${s1.cue.flips}/${s2.cue.flips}/${s3.cue.flips} · system pauses logged ${s1.cue.sys}/${s2.cue.sys}/${s3.cue.sys} (seams 1/2/3)`);
+ppGate(s3, 'fallback: ');
 R('fallback: the beat lock holds inside its 40 ms contract', s3.m.phase != null && s3.m.phase < 40,
   s3.m.phase == null ? 'not measured' : s3.m.phase.toFixed(1) + ' ms');
 // silence is only "none" over a blend that was actually heard: every fifth must hold samples

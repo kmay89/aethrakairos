@@ -1953,6 +1953,7 @@
  "cued · PLAY to audition": "подготовлен · PLAY, чтобы прослушать",
  "empty — LOAD a pick, or a pad": "пусто — LOAD выбор или пэд",
  "fader {pct}% to B": "фейдер на {pct}% к B",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "Кабина закрыта, фейдер остался на {pct}% к B — микс стоит там, где его оставила твоя рука, пока АВТО в кабине не заберёт его",
  "loaded · cued at {time}": "загружен · подготовлен на {time}",
  "nothing to cue — LOAD a pick, or a pad": "нечего ставить на cue — LOAD выбор или пэд",
  "nothing to play — LOAD a pick, or a pad": "нечего играть — LOAD выбор или пэд",

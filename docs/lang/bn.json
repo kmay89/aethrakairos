@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "কিউ করা · শুনতে PLAY",
  "empty — LOAD a pick, or a pad": "খালি — LOAD দিয়ে একটি পছন্দ, বা একটি প্যাড",
  "fader {pct}% to B": "ফেডার B-এর দিকে {pct}%",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "বুথ বন্ধ হলো, ফেডার B-এর দিকে {pct}%-এ ধরা — বুথের অটো ফিরিয়ে না নেওয়া পর্যন্ত মিক্স থাকবে যেখানে আপনার হাত রেখে গেছে",
  "loaded · cued at {time}": "লোড হয়েছে · {time}-এ কিউ করা",
  "nothing to cue — LOAD a pick, or a pad": "cue করার কিছু নেই — LOAD দিয়ে একটি পছন্দ, বা একটি প্যাড",
  "nothing to play — LOAD a pick, or a pad": "বাজানোর কিছু নেই — LOAD দিয়ে একটি পছন্দ, বা একটি প্যাড",
