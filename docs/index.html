@@ -34138,14 +34138,28 @@ const BOOTH = {
     const beat = clamp01(AE.f.beat);
 
     // ---- the room's own light: the panel's ambient glow blends toward
-    // whichever deck owns the room and breathes gently with the beat — DJ
-    // booth colour, kept low and slow so it reads as mood lighting
+    // whichever deck owns the room — DJ booth colour, kept low and slow so it
+    // reads as mood lighting
     {
       const wA = gA, wB = tB ? gB : 0, wSum = wA + wB || 1;
       const gr = Math.round((accA[0] * wA + accB[0] * wB) / wSum);
       const gg = Math.round((accA[1] * wA + accB[1] * wB) / wSum);
       const gb = Math.round((accA[2] * wA + accB[2] * wB) / wSum);
-      el.booth.style.setProperty('--booth-glow', `rgba(${gr},${gg},${gb},${(0.16 + beat * 0.10).toFixed(3)})`);
+      /* WRITTEN WHEN IT CHANGES, AT MOST FOUR TIMES A SECOND, AND NEVER WITH
+         THE BEAT. --booth-glow is inherited by every element in the booth and
+         drives a 70 px blurred box-shadow under a 30 px backdrop blur, with a
+         0.9 s transition on it. A new value every frame (the beat's breath was
+         in the alpha) restarted that transition, recalculated the booth's style
+         and repainted the whole panel on EVERY frame: measured, about 200 ms of
+         style work a second with the booth open, and the UI jittered under it.
+         The transition had low-passed the breath to a few hundredths of alpha
+         anyway; the colour still follows whoever owns the room, and the
+         transition still glides it. */
+      const glow = `rgba(${gr},${gg},${gb},0.2)`, nowMs = performance.now();
+      if (glow !== BOOTH._glow && !(nowMs - (BOOTH._glowAt || 0) < 250)){
+        BOOTH._glow = glow; BOOTH._glowAt = nowMs;
+        el.booth.style.setProperty('--booth-glow', glow);
+      }
     }
 
     // ---- the device wears the keys: deck A's colour washes in from the
@@ -70600,7 +70614,8 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && POWER.mode === 'show') POWER.wake(true);
   if (!document.hidden) POWER.hint();
 });
-let lastT = performance.now(), uiAccum = 0, frameMs = 16, govT = 0, persistAccum = 0, gridBeatIdx = -1, accentAccum = 0;
+let lastT = performance.now(), uiAccum = 0, frameMs = 16, govT = 0, persistAccum = 0, gridBeatIdx = -1, accentAccum = 0, accentLast = null;
+const ACCENT_STEP = 6;   // 0-255 — how far a channel of the chrome accent moves before it is written (see the frame loop)
 // the seek bar and the beat dot remember what they last SHOWED, so a frame
 // whose value has not visibly changed writes nothing to the DOM (see frame)
 let seekAccum = 0;
@@ -76061,8 +76076,20 @@ function frame(now){
     const to255 = v => [Math.round(v[0]*255), Math.round(v[1]*255), Math.round(v[2]*255)];
     const A = to255(a), C = to255(c);
     accentAccum = (accentAccum || 0) + dt;
-    if (accentAccum > 0.08){                          // ~12 Hz — smooth, cheap
+    /* ONLY WHEN THE COLOUR HAS MOVED. These five variables live on :root and
+       every element inherits them, so each write is a style recalculation of
+       the whole document (650-800 elements, measured). Written twelve times a
+       second whether or not the palette had moved, they cost over 250 ms of
+       style work a second during playback: a steady hitch under every
+       animation in the chrome. The palette glides slowly, so a write now waits
+       until a channel has moved ACCENT_STEP, or the glide has come to rest
+       somewhere new for half a second: the chrome still follows the key, with
+       the handful of recalcs a glide needs instead of twelve a second. */
+    const dA = accentLast ? Math.max(Math.abs(A[0] - accentLast[0]), Math.abs(A[1] - accentLast[1]), Math.abs(A[2] - accentLast[2]),
+      Math.abs(C[0] - accentLast[3]), Math.abs(C[1] - accentLast[4]), Math.abs(C[2] - accentLast[5])) : Infinity;
+    if (accentAccum > 0.08 && (dA >= ACCENT_STEP || (dA > 0 && accentAccum > 0.5))){
       accentAccum = 0;
+      accentLast = [A[0], A[1], A[2], C[0], C[1], C[2]];
       const rs = document.documentElement.style;
       rs.setProperty('--accent', `rgb(${A[0]},${A[1]},${A[2]})`);
       rs.setProperty('--accent-2', `rgb(${C[0]},${C[1]},${C[2]})`);

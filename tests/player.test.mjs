@@ -11337,6 +11337,41 @@ test('boothFaderKey: [ ] { } \\ by the character typed, through AltGr and Option
   for (const k of ['a', ' ', 'Escape', '(', '8', '', undefined]) assert.equal(S.boothFaderKey(k), null, String(k));
 });
 
+test('the chrome stays still between colour changes: the root accent is written only when it has moved, the booth glow never with the beat', () => {
+  /* Every write of a :root custom property recalculates the whole document's
+     style (650-800 elements, measured), and the booth glow drives a 70 px
+     blurred box-shadow on a 0.9 s transition: written every frame they cost
+     ~250 ms and ~200 ms of style work a second, the UI's steady jitter. */
+  const i0 = html.indexOf('accentAccum = (accentAccum || 0) + dt;'), i1 = html.indexOf('WAVE.accent = A;', i0);
+  assert.ok(i0 > 0 && i1 > i0, 'the accent block is in the frame loop');
+  const block = html.slice(i0, i1);
+  const writes = [];
+  const env = { dt: 1 / 60, accentAccum: 0, accentLast: null, A: [0, 0, 0], C: [0, 0, 0], ACCENT_STEP: 6,
+    document: { documentElement: { style: { setProperty: (k, v) => writes.push([k, v]) } } } };
+  const step = new Function('env', 'with (env) {' + block + '}');
+  const run = (secs, f) => { for (let t = 0; t < secs; t += env.dt){ const a = f(t); env.A = a[0]; env.C = a[1]; step(env); } };
+  // a palette at rest: one write, then nothing (it was five properties twelve times a second)
+  run(5, () => [[120, 40, 200], [30, 200, 180]]);
+  const atRest = writes.length;
+  assert.equal(atRest, 5, 'one batch of five properties for a palette that does not move: ' + atRest);
+  // a palette breathing by a unit or two (the music's live drift) waits for the settle, then lands
+  writes.length = 0;
+  run(5, t => [[120 + Math.round(Math.sin(t * 6)), 40, 200], [30, 200, 180]]);
+  assert.ok(writes.length / 5 <= 12, 'a one-unit wobble writes at most twice a second: ' + writes.length / 5 + ' batches in 5 s');
+  // a real glide (a key change, 100 units over 4 s) still follows: every ACCENT_STEP, never twelve a second
+  writes.length = 0; env.accentLast = [0, 0, 0, 0, 0, 0];
+  run(4, t => [[Math.round(25 * t), 0, 0], [0, 0, 0]]);
+  const batches = writes.length / 5;
+  assert.ok(batches >= 14 && batches <= 20, 'a 100-unit glide in 6-unit steps: ' + batches + ' batches');
+  // the booth glow: no beat in its value, written only when it changes, at most every 250 ms
+  const b0 = html.indexOf("const glow = `rgba(${gr},${gg},${gb},0.2)`"), b1 = html.indexOf('}\n    }', b0);
+  assert.ok(b0 > 0, 'the booth glow is a fixed-alpha colour');
+  const gw = html.slice(b0, b1);
+  assert.ok(!/beat/.test(gw), 'the glow never carries the beat');
+  assert.ok(/glow !== BOOTH\._glow/.test(gw) && /< 250/.test(gw), 'written on a change, at most four times a second');
+  assert.equal((html.match(/--booth-glow', `rgba/g) || []).length, 0, 'no other per-frame writer of the glow');
+});
+
 test('the booth wiring: held cues let go with the booth and the window, booth buttons keep their own Space, the rack and the platter hold off the ghost, SCRATCH pads take the keyboard', () => {
   const src = (a, b) => { const i = html.indexOf(a); assert.ok(i >= 0, 'anchor: ' + a); return html.slice(i, html.indexOf(b, i)); };
   // R15: a cue held as the booth closes or the window blurs is let go; the lift is not gated on the booth being open
