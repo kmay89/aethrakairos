@@ -13781,6 +13781,7 @@ const player = {
     } else if (i < this.cur) this.cur--;
     // blob-URL guard: removing streamed tracks must never revoke catalog URLs
     if (track.url && track.url.startsWith('blob:')) URL.revokeObjectURL(track.url);
+    if (!this.tracks.length) PERSIST.emptied = true;   // the last row went by hand
     this.renderList(); this.refreshTitle(); updatePlayIcon(); PERSIST.poke();
   },
   clear(){
@@ -13789,6 +13790,7 @@ const player = {
     if (AE.decks) AE.decks.forEach(d => { d.a.pause(); d.a.src = ''; });
     this.tracks.forEach(t => { if (t.url && t.url.startsWith('blob:')) URL.revokeObjectURL(t.url); });
     this.tracks = []; this.demoTrack = null; this.history = [];
+    PERSIST.emptied = true;              // the listener's own empty queue is the one to keep
     this.quantum.on = false;
     this.stopAll();
     this.renderList();
@@ -14355,6 +14357,15 @@ const DB = {
     return new Promise((res, rej) => {
       const tx = this._db.transaction(store, mode);
       const out = fn(tx.objectStore(store));
+      /* COMMIT NOW, NOT WHEN THE TASK ENDS. A transaction auto-commits only once
+         the task that opened it is over — and the pagehide save runs in the very
+         last task a page gets: the document is torn down first, the put is
+         aborted with it, and every reload restored a position three seconds old
+         (measured 0 of 5 landed; with commit() 5 of 5, within 0.05 s). Every
+         caller here issues exactly one request, synchronously inside fn, so
+         nothing can be queued after the commit. An engine without commit() keeps
+         the old auto-commit; one that throws (already committing) costs nothing. */
+      if (typeof tx.commit === 'function'){ try { tx.commit(); } catch (e){} }
       tx.oncomplete = () => res(out && out.result !== undefined ? out.result : undefined);
       tx.onerror = () => rej(tx.error);
     });
@@ -14557,6 +14568,17 @@ function trackKey(t){ return t ? (t.sha256 || (t.local ? null : t.url)) : null; 
 /* ---- transport state: written on every change (throttled), restored paused ---- */
 const PERSIST = {
   _t: null, restoring: false,
+  /* NOTHING IS WRITTEN UNTIL BOOT HAS READ WHAT IS THERE. Until the catalog has
+     loaded and restore() has run, player.tracks is empty — so a pagehide or a
+     hide in that window (a pull-to-refresh on a slow boot, a second Cmd-R) saved
+     {queue: []} over the set on disk, and the commit in DB._tx made it land: the
+     next boot found nothing and opened the first-run chooser. `ready` is set
+     only once boot has decided (restore returned, or a ritual, a shared track,
+     the first run, the demo) — never where the catalog failed or the page is a
+     local file: the tracks are empty there and the set on disk is still the
+     listener's. It gates save() itself, so the poke timer, the language
+     change's beforeReload and the update swap's saves are all covered. */
+  ready: false, _had: 0, emptied: false,
   poke(){
     if (this.restoring) return;
     clearTimeout(this._t);
@@ -14584,9 +14606,19 @@ const PERSIST = {
       decks: (typeof DECKS !== 'undefined') ? DECKS.snapshot() : null,   // a hand's record on the idle deck, and the handle's law
     };
   },
-  save(){ if (!this.restoring) DB.kvSet('transport', this.snapshot()).catch(() => {}); },
+  save(){
+    if (this.restoring || !this.ready) return;
+    const s = this.snapshot();
+    /* …and never an empty queue over a kept one, unless a hand emptied it (the
+       playlist cleared, its last row removed): a backstop for any boot path
+       the gate above has not met. */
+    if (!s.queue.length && this._had > 0 && !this.emptied) return;
+    this._had = s.queue.length; this.emptied = false;
+    DB.kvSet('transport', s).catch(() => {});
+  },
   async restore(){
     const s = await DB.kvGet('transport');
+    if (s && s.queue && s.queue.length) this._had = s.queue.length;
     if (!s || !s.queue || !s.queue.length) return false;
     const byKey = new Map(player.tracks.map(t => [trackKey(t), t]));
     const { kept, dropped } = reconcileQueue(s.queue, byKey);
@@ -80079,11 +80111,14 @@ const PIANO = {
       const ritual = ritualByKey(params.get('ritual') || '');
       if (ritual){
         // a home-screen shortcut or shared link: explicit intent beats restore
+        PERSIST.ready = true;
         engageRitual(ritual);
       } else if (deepLinkTrack(params.get('t'))){
         // a shared track: cued paused (phones require the gesture anyway)
+        PERSIST.ready = true;
       } else {
         const restored = await PERSIST.restore();
+        PERSIST.ready = true;          // the stored set has been read: from here a save writes the set as it is
         if (restored){
           player.renderList();
           toast(T('Restored — tap play to resume'));

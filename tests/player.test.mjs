@@ -752,6 +752,62 @@ test('restore reconciliation: keeps the living, counts the vanished', () => {
   assert.equal(dropped, 2);
 });
 
+/* The shipped DB._tx and PERSIST.save, sliced out of the page and run against
+   stubs: what they do is what the browser gets. */
+function shippedMethod(src, name, next){
+  const i = src.indexOf('\n  ' + name + '(');
+  const j = src.indexOf('\n  ' + next, i + 1);
+  if (i < 0 || j < 0) throw new Error('method ' + name + ' not found');
+  return src.slice(i, j).trim().replace(/,$/, '');
+}
+const dbSrc = html.slice(html.indexOf('const DB = {'), html.indexOf('const DB = {') + 20000);
+const persistSrc = html.slice(html.indexOf('const PERSIST = {'), html.indexOf('const PERSIST = {') + 12000);
+
+test('the pagehide save lands: a transaction is committed in the task that wrote it', async () => {
+  const tx = new Function('return {' + shippedMethod(dbSrc, '_tx', 'async kvGet') + '};')()._tx;
+  const trace = [];
+  const mkDb = commit => ({ transaction(){
+    const t = { objectStore: () => ({ put: () => { trace.push('put'); return { result: 'k' }; } }) };
+    if (commit) t.commit = commit;
+    setTimeout(() => t.oncomplete && t.oncomplete(), 0);
+    return t;
+  } });
+  const r = await tx.call({ _db: mkDb(() => trace.push('commit')) }, 'kv', 'readwrite', s => s.put(1, 'transport'));
+  assert.deepEqual(trace, ['put', 'commit'], 'commit() right after the one request, in the same task');
+  assert.equal(r, 'k');
+  trace.length = 0;
+  await tx.call({ _db: mkDb(null) }, 'kv', 'readwrite', s => s.put(1, 'k'));
+  assert.deepEqual(trace, ['put'], 'an engine without commit() keeps its auto-commit');
+  await tx.call({ _db: mkDb(() => { throw new Error('InvalidStateError'); }) }, 'kv', 'readwrite', s => s.put(1, 'k'));
+});
+
+test('nothing is saved before boot has read the stored set — and never an empty queue over a kept one', () => {
+  const save = new Function('DB', 'return {' + shippedMethod(persistSrc, 'save', 'async restore') + '};');
+  const writes = [];
+  const DB = { kvSet: (k, v) => { writes.push(v.queue.length); return Promise.resolve(); } };
+  const P = Object.assign(save(DB), { restoring: false, ready: false, _had: 0, emptied: false, q: [] });
+  P.snapshot = () => ({ queue: P.q.slice() });
+  P.save();
+  assert.deepEqual(writes, [], 'a pagehide in the boot window writes nothing (the catalog has not loaded)');
+  P.ready = true; P._had = 7;                     // restore read a queue of seven
+  P.save();
+  assert.deepEqual(writes, [], 'an empty snapshot never replaces the kept seven');
+  P.q = ['a', 'b']; P.save();
+  assert.deepEqual(writes, [2], 'the set as it is, once boot has decided');
+  P.q = []; P.save();
+  assert.deepEqual(writes, [2], 'still no empty queue over a kept one');
+  P.emptied = true; P.save();
+  assert.deepEqual(writes, [2, 0], 'unless a hand emptied it');
+  P.restoring = true; P.q = ['c']; P.save();
+  assert.deepEqual(writes, [2, 0], 'and nothing while a restore is laying the set out');
+  // boot flips the gate only once it has decided — never in the failed-catalog or local-file branches
+  const boot = html.slice(html.indexOf('(async function boot(){'));
+  const okAt = boot.indexOf('if (okLoad){'), sets = [...boot.matchAll(/PERSIST\.ready = true/g)].map(m => m.index);
+  assert.equal(sets.length, 3, 'ritual, shared track, and after restore()');
+  assert.ok(sets.every(i => i > okAt && i < boot.indexOf('registerSW();', okAt)), 'all inside the catalog-loaded branch');
+  assert.ok(/const restored = await PERSIST\.restore\(\);\s*PERSIST\.ready = true;/.test(boot), 'after restore() returns, not before');
+});
+
 // ---------------------------------------------------------------- colour engine
 
 test('camelot wheel maps to the colour wheel — the crate chip mapping', () => {
