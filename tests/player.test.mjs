@@ -5377,7 +5377,9 @@ test('the hand on the platter: a dropped hand re-takes the record, a still finge
   assert.match(html, /lift\(t\)\{[\s\S]{0,400}const v = vinylThrowSpeed\(p\.v, Math\.max\(0, \(\(t > 0 \? t : performance\.now\(\)\) - p\.t\) \/ 1000 - VINYL_INPUT_PERIOD\)\);/);
   assert.ok(S.vinylThrowSpeed(3, Math.max(0, 0.0167 - S.VINYL_INPUT_PERIOD)) > 2.9, 'a flick read a frame late keeps its speed');
   assert.match(html, /const to = Math\.max\(0, this\._landing\(place\) \+ vinylBackLead\(this\._seekLat, this\.rate\)\);/);
-  assert.match(html, /if \(holding\(\)\)\{ this\.post\(\{ op: 'rebase' \}\); return; \}\s*this\.drop\(\);/);
+  assert.match(html, /if \(holding\(\)\)\{ this\.rebase\(\); return; \}\s*this\.drop\(\);/);
+  // …the room's tape rebases bare; the song tape's edge is put where the element landed, read at 'seeked', in the same message
+  assert.match(html, /rebase\(\)\{\s*if \(!this\.song\(\)\)\{ this\.post\(\{ op: 'rebase' \}\); return; \}[\s\S]{0,120}this\.post\(\{ op: 'rebase', at: VINYL\._edgeOf\(d\) \}\);/);
   assert.match(html, /if \(idle && this\.mode === 'stopped'\)\{/, 'the stopped platter restarts, latched or one-shot');
   assert.match(html, /this\.lag > \(this\.song\(\) \? VINYL_RING_SEC : VINYL\.ringSec\(\)\) - 3/, 'the reach is the ring\'s real length');
   assert.match(html, /processorOptions: \{ seconds: VINYL\.ringSec\(\) \}/);
@@ -10720,6 +10722,209 @@ await Promise.all(pending);
     assert.ok(outL.subarray(8192 + 512).every(v => v === 0), 'silent once the fade is done');
     assert.equal(V.S.engaged, false);
   });
+  /* ---- P5: the iPhone's platter matches the record — its level, its rebase, its hand-over ---- */
+  const V5 = new Function(block('vinyl') + '\nreturn { vinylSongGain, elementHonoursVolume, vinylSongEdge, vinylHandoverAt, vinylClockKind };')();
+  test('song tape: its level is the element\'s — the slider only where the element hears it, the trim only where the graph carries it, the mute always', () => {
+    const g = V5.vinylSongGain;
+    // today's iPhone route (deaf element, no graph): unity whatever the slider — a grab dropped 3.6 dB at 0.8, 12 dB at 0.5, everything at 0
+    for (const v of [0.8, 1, 0.5, 0]) assert.equal(g(v, 0.676, false, false, false), 1, 'slider ' + v);
+    assert.equal(g(0.8, 0.676, false, false, true), 0, 'the mute is the mute');
+    assert.ok(Math.abs(g(0.5, 0.676, true, false, false) - 0.5) < 1e-12, 'an element that hears its volume: the slider, once (never its square)');
+    assert.ok(Math.abs(g(0.5, 0.676, true, true, false) - 0.338) < 1e-12, '…and the trim where the graph carries it');
+    assert.equal(g(1, 3, false, true, false), 1.5, 'clamped'); assert.equal(g(1, NaN, false, true, false), 1);
+    // the volume test asks the element: a read-only one (iOS) says no, a normal one yes, and it is put back
+    const ro = { get volume(){ return 1; }, set volume(x){} };
+    let vv = 0.3; const rw = { get volume(){ return vv; }, set volume(x){ vv = x; } };
+    assert.equal(V5.elementHonoursVolume(ro), false);
+    assert.equal(V5.elementHonoursVolume(rw), true); assert.equal(vv, 0.3, 'restored');
+    // wired: master → post → (direct | limiter); the tape joins at post; the master still follows the slider, and the piano is on it
+    assert.match(html, /AE\.master\.connect\(AE\.post\); AE\.post\.connect\(AE\.direct\); AE\.direct\.connect\(AE\.out\);/);
+    assert.match(html, /AE\.post\.connect\(node\); node\.connect\(g\); g\.connect\(AE\.out\);/, 'the limiter taps post');
+    assert.match(html, /node\.connect\(gain\); gain\.connect\(AE\.post \|\| AE\.master/, 'the tape is summed after the master');
+    assert.match(html, /const v = vinylSongGain\(el\.vol \? parseInt\(el\.vol\.value, 10\) \/ 100 : 1, d && d\.norm, elementHonoursVolume\(\), !!AE\.graphLive, !!AE\.muted\);/);
+    assert.match(html, /if \(AE\.master\) setMasterGain\(IS_IOS && IOS_GRAPH \? 1 : v, 0\.03\);/, 'the master is not pinned on iOS');
+    assert.match(html, /const dest = AE\.master \|\| AE\.ctx\.destination;\s*this\.engine\.init/, 'the piano feeds the master');
+  });
+  test('song tape: the user\'s mute is the deaf element\'s own, and a platter let go never clears it', () => {
+    const src = (start, end) => { const a = html.indexOf(start); assert.ok(a > 0, start); return html.slice(a, html.indexOf(end, a) + end.length); };
+    const fn = src('function applyUserMute(){', '\n}\n'), mu = src('  _mute(on){', '\n  },');
+    const mk = () => ({ a: { muted: false }, _userMuted: false, _seekPending: false });
+    const d0 = mk(), d1 = mk();
+    const env = { AE: { decks: [d0, d1], muted: false, graphLive: false }, deaf: true };
+    const { VINYL, applyUserMute } = new Function('env', 'const AE = env.AE, IOS_GRAPH = false; const elementHonoursVolume = () => !env.deaf; const activeDeck = () => AE.decks[0];\n'
+      + 'const VINYL = { _songMuted: null,\n' + mu + '\n};\n' + fn + '\nreturn { VINYL, applyUserMute };')(env);
+    // M, a grab, a lift: the lift used to sound the element at full under a muted player
+    env.AE.muted = true; applyUserMute();
+    assert.ok(d0.a.muted && d1.a.muted && d0._userMuted, 'M mutes the deaf elements');
+    VINYL._mute(true); VINYL._mute(false);
+    assert.equal(d0.a.muted, true, 'the platter let go: the user\'s mute holds');
+    env.AE.muted = false; applyUserMute(); assert.equal(d0.a.muted, false, 'unmuted');
+    // a grab, M during the hold, the lift
+    VINYL._mute(true); env.AE.muted = true; applyUserMute(); VINYL._mute(false);
+    assert.equal(d0.a.muted, true, 'muted mid-scratch: still muted at the lift');
+    // muted, a grab, the unmute during the hold: the hand keeps the element quiet until it lets go
+    VINYL._mute(true); env.AE.muted = false; applyUserMute();
+    assert.equal(d0.a.muted, true, 'the hand still has the record');
+    VINYL._mute(false); assert.equal(d0.a.muted, false, 'and gives the element back at the lift');
+    // a resume seek's mute is its own
+    env.AE.muted = true; applyUserMute(); d0._seekPending = true; env.AE.muted = false; applyUserMute();
+    assert.equal(d0.a.muted, true, 'a seek still landing keeps its mute');
+    // an element that hears its volume: the slider does the muting, a.muted is left alone
+    const d2 = mk(); env.AE.decks = [d2]; env.deaf = false; env.AE.muted = true; applyUserMute();
+    assert.equal(d2.a.muted, false);
+    assert.match(html, /VINYL\.songVolume\(\);[^\n]*\n\s*applyUserMute\(\);/, 'applyVolume asks');
+    assert.match(html, /a\.addEventListener\('volumechange', \(\) => \{ if \(d\.a === a && d\._userMuted && AE\.muted && !a\.muted\) a\.muted = true; \}\);/, 'an element unmuted under the user\'s mute is muted again');
+  });
+  // the song tape run block by block with the context's clock (now = the block's first frame)
+  const songT = (T, out) => { let now = 0; return { get now(){ return now; }, run(k, R){ for (let j = 0; j < k; j++){ const a = new Float32Array(128), b = new Float32Array(128); S.vinylSongProcess(T, a, b, 128, now); if (out) out.push(...a); if (R) R.push(...b); now += 128 / sr; } } }; };
+  test('song tape: a re-grab during a hold-release rebases onto where the element landed — no jump, no wind-up', () => {
+    const T = S.makeVinylSong(sr, tape(tsr * 30), null, tsr), B = songT(T);
+    S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage', gen: 1 });
+    B.run(75);
+    S.vinylSongCommand(T, { op: 'grab' });
+    for (let k = 1; k <= 8; k++){ S.vinylSongCommand(T, { op: 'handAt', x: -0.5 * k / 8 }); B.run(5); }   // pulled back half a second
+    B.run(60);
+    // slip off, lifted: the deck is sent to the platter's place, and a finger has the record again before it lands (the edge runs on from the pre-seek clock)
+    const to = T.pos / tsr + 0.12;
+    B.run(110);
+    const before = { pos: T.pos, to: T.handTo, from: T.handFrom };
+    S.vinylSongCommand(T, { op: 'rebase', at: to });          // read at 'seeked'
+    assert.ok(Math.abs(T.pos - to * tsr) <= 3, 'the head is where the element landed: ' + ((T.pos - to * tsr) / tsr * 1000).toFixed(2) + ' ms');
+    assert.ok(Math.abs((T.handTo - before.to) - (T.pos - before.pos)) < 1e-6 && Math.abs((T.handFrom - before.from) - (T.pos - before.pos)) < 1e-6, 'the finger\'s place moved with it');
+    const p0 = T.pos;
+    B.run(150);                                                 // 0.4 s: the element plays on, the finger is still
+    S.vinylSongCommand(T, { op: 'clock', at: to + 0.4, rate: 1 });
+    B.run(40);
+    assert.ok(Math.abs(T.pos - p0) < 0.001 * tsr, 'a later soft clock moves the head ' + ((T.pos - p0) / tsr * 1000).toFixed(2) + ' ms (it jumped 2.8 s)');
+    assert.ok(Math.abs(T.platter.rate) < 0.05, 'and the record stays still under the finger: ' + T.platter.rate.toFixed(3) + '× (it wound to 8×)');
+    // wired: the soft clock waits while a seek is in flight; a timed-out landing with a finger down is still listened for
+    assert.match(html, /if \(d && !this\._back && !d\.a\.seeking && \(now - VINYL\._clockAt > 500 \|\| VINYL\._clockDue\(d\)\)\) VINYL\._clock\(false\);/);
+    assert.match(html, /if \(holding\(\)\)\{\s*this\._back = null;\s*if \(this\.song\(\)\)\{ b\.late = true; return; \}/);
+    assert.match(html, /if \(b\.late\)\{ if \(this\.engaged && this\._gen === gen && !this\._back && holding\(\)\) this\.rebase\(\); return; \}/);
+  });
+  test('song tape: a jump of the edge under an engaged record takes the head and the finger with it, under a fade with no click', () => {
+    // a 202.5 Hz tone: both jumps land half a cycle out of phase, so a cut is a step the size of the tone
+    const f = 202.5, tone = new Int16Array(tsr * 30);
+    for (let i = 0; i < tone.length; i++) tone[i] = Math.round(16384 * Math.sin(2 * Math.PI * f * i / tsr));
+    const bound = 2 * Math.PI * f / sr * 0.5 * 1.1 + 1 / (S.VINYL_RAMP_SEC * sr);   // the tone's own slope, plus the fade between two of it
+    for (const jump of [-2.6, 1]) for (const finger of [false, true]){
+      const T = S.makeVinylSong(sr, tone, null, tsr), out = [], B = songT(T, out);
+      S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
+      S.vinylSongCommand(T, { op: 'engage', gen: 1 });
+      B.run(40);
+      if (finger){ S.vinylSongCommand(T, { op: 'grab' }); S.vinylSongCommand(T, { op: 'handAt', x: -0.2 }); B.run(40); }
+      const before = { pos: T.pos, to: T.handTo }, i0 = out.length, d = jump * tsr;
+      S.vinylSongCommand(T, { op: 'clock', at: T.written / tsr + jump, rate: 1 });   // a beat jump (FX._seek) nobody told the tape about
+      B.run(20);
+      const tag = jump + ' s' + (finger ? ', a finger down' : '');
+      if (finger) assert.ok(Math.abs((T.handTo - before.to) - d) < 1 && Math.abs(T.platter.rate) < 0.05, tag + ': the finger\'s place went with it, the record stays still at ' + T.platter.rate.toFixed(3) + '×');
+      else assert.ok(Math.abs((T.pos - before.pos) - d - 20 * 128 * tsr / sr) < 4, tag + ': the head went with the edge');
+      let worst = 0; for (let i = i0 - 200; i < i0 + 800; i++) worst = Math.max(worst, Math.abs(out[i] - out[i - 1]));
+      assert.ok(worst < bound, tag + ': the output crosses over without a step — worst ' + worst.toFixed(4) + ' (bound ' + bound.toFixed(4) + ')');
+    }
+  });
+  test('song tape: a stalled element is waited for, never rewound onto — and a jump during a stall is still a jump', () => {
+    const K = V5.vinylClockKind;
+    assert.equal(K(10.5, 10, 0.5, 1, true), '', 'it played');
+    assert.equal(K(10, 10, 0.5, 1, true), 'stall', 'it stood still');
+    assert.equal(K(10.2, 10, 0.5, 1, true), 'stall', 'it crawled');
+    assert.equal(K(10.01, 10, 0.016, 1, false), 'stall', 'it is waiting for bytes');
+    assert.equal(K(10, 10, 0.016, 1, true), '', 'a frame is too soon to call a crawl');
+    assert.equal(K(10.01, 10, 0.15, 1, true), '', '…and so is a playhead that stuck for 150 ms on a busy main thread (the edge froze, the tape dropped out)');
+    assert.equal(K(7.4, 10, 0.5, 1, true), 'jump'); assert.equal(K(12, 10, 0.5, 1, true), 'jump');
+    assert.equal(K(7.4, 10, 0.5, 1, false), 'jump', 'a seek that lands into a wait is still a jump');
+    assert.equal(K(10, -1, 0, 1, true), '', 'no history: a plain clock');
+    const T = S.makeVinylSong(sr, tape(tsr * 30), null, tsr), B = songT(T);
+    S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage', gen: 1 });
+    let back = 0, last = T.pos;
+    const step = (secs, clock) => { const n = Math.round(secs * sr / 128); for (let j = 0; j < n; j++){ B.run(1); back = Math.max(back, last - T.pos); last = T.pos; } if (clock) S.vinylSongCommand(T, clock); };
+    step(0.5, { op: 'clock', at: 10.5, rate: 1 }); step(0.5, { op: 'clock', at: 11, rate: 1 });
+    // the element stalls at 11 s, and the main thread hears of it 0.4 s late: the edge has run on to 11.4
+    step(0.4, { op: 'clock', at: 11, rate: 1, stall: true });
+    step(0.5, { op: 'clock', at: 11, rate: 1, stall: true }); step(0.6, { op: 'clock', at: 11, rate: 1, stall: true });
+    // it plays again at t = 2.5 s, from 11
+    for (const at of [11.5, 12, 12.5, 13]) step(0.5, { op: 'clock', at, rate: 1 });
+    step(0.1);
+    assert.ok(back <= 1, 'the head never went back: ' + (back / tsr * 1000).toFixed(1) + ' ms at most (it replayed 0.4 s at every clock)');
+    assert.ok(Math.abs(T.written / tsr - 13.1) < 0.05, 'and the edge is back on the element: ' + (T.written / tsr).toFixed(3) + ' s');
+    // a stall, then a jump while stalled: the edge (and the head) go to the jump
+    step(0.3, { op: 'clock', at: 13.1, rate: 1, stall: true });
+    const p1 = T.pos;
+    S.vinylSongCommand(T, { op: 'clock', at: 5, rate: 1, stall: true, jump: true });
+    assert.ok(Math.abs(T.written - 5 * tsr) < 1 && T.pos < p1 - 7 * tsr && T.held, 'a jump is a jump, and the edge waits at its landing');
+    // wired: the main thread says which
+    assert.match(html, /const k = vinylClockKind\(ct, this\._clkCt, \(now - this\._clkT\) \/ 1000, m\.rate, d\.a\.readyState >= 3\);\s*if \(k === 'stall'\) m\.stall = true; else if \(k === 'jump'\) m\.jump = true;/);
+    assert.match(html, /const adv = S\.held \? 0 : st \* S\.deckRate;/, 'a held edge stands still');
+  });
+  test('song tape: the hand-over runs on DECKROUTE\'s dials — a grab and a lift leave no hole and no repeat beyond a block, at any block phase', () => {
+    const SR = 48000, Bk = 128, Gt = 0.05, Mt = 0.015;   // the device's tap and mute lags (relative: a mute is heard Mt after a graph event written with it)
+    const ONE = new Int16Array(SR * 20).fill(16384), RAMP = new Int16Array(SR * 20);
+    for (let i = 0; i < RAMP.length; i++) RAMP[i] = i % 32000;
+    const e0 = 5, wrap = x => { x %= 32000; if (x > 16000) x -= 32000; if (x < -16000) x += 32000; return x; };
+    // phase: where in a block the main thread acts (its messages land at the next boundary); old: today's arithmetic (no lead, the fade at once)
+    const replay = (phase, G, M, old) => {
+      const T = S.makeVinylSong(SR, ONE, RAMP, SR), L = [], R = [];
+      let now = 0;
+      const run = k => { for (let j = 0; j < k; j++){ const a = new Float32Array(Bk), b = new Float32Array(Bk); S.vinylSongProcess(T, a, b, Bk, now); L.push(...a); R.push(...b); now += Bk / SR; } };
+      const edge = t => old ? e0 + t : V5.vinylSongEdge(e0 + t, 1, G);
+      const at = t => old ? undefined : V5.vinylHandoverAt(t, M);
+      const tNow = () => now - (1 - phase) * Bk / SR;
+      S.vinylSongCommand(T, { op: 'clock', at: edge(0), rate: 1, hard: true });
+      run(100);
+      const tg = tNow();
+      S.vinylSongCommand(T, { op: 'clock', at: edge(tg), rate: 1, hard: true });
+      S.vinylSongCommand(T, { op: 'engage', gen: 1, at: at(tg) });
+      const ig = L.length; run(60);
+      for (let k = 0; k < 4; k++){ S.vinylSongCommand(T, { op: 'clock', at: edge(tNow()), rate: 1 }); run(190); }
+      const tl = tNow();
+      S.vinylSongCommand(T, { op: 'release', at: at(tl) });
+      const il = L.length; run(60);
+      // the tape's 0.5-gain crossing (L is gain × 0.5) and the song it plays there (R ÷ the gain); the element is heard Gt sooner than the graph
+      const cross = (from, up) => { for (let i = from; i < L.length; i++) if (up ? L[i] >= 0.25 : L[i] <= 0.25) return { x: i / SR, pos: R[i] * 32768 / (2 * L[i]) }; return null; };
+      const g = cross(ig, true), l = cross(il, false);
+      return {
+        hole: (g.x - tg - Mt) * 1000, rep: wrap((e0 + g.x + Gt) * SR - g.pos) / SR * 1000,     // grab: a gap before the tape is heard; music the tape plays again
+        lhole: (tl + Mt - l.x) * 1000, skip: wrap((e0 + l.x + Gt) * SR - l.pos) / SR * 1000,   // lift: a gap before the element is heard; music jumped over
+      };
+    };
+    for (const ph of [0.1, 0.5, 0.95]){
+      const n = replay(ph, Gt, Mt, false), o = replay(ph, 0, 0, true), z = replay(ph, Gt, 0, false);
+      const f = r => 'grab ' + r.hole.toFixed(1) + ' ms hole / ' + r.rep.toFixed(1) + ' ms again, lift ' + r.lhole.toFixed(1) + ' ms hole / ' + r.skip.toFixed(1) + ' ms skipped';
+      assert.ok(Math.abs(n.hole) < 2 && Math.abs(n.lhole) < 2 && n.rep > -0.5 && n.rep < 3 && n.skip > -0.5 && n.skip < 3, 'phase ' + ph + ', dials matching: ' + f(n));
+      assert.ok(o.hole < -8 && o.rep > 45 && o.lhole > 8 && o.skip > 45, 'phase ' + ph + ', today\'s arithmetic reproduces the fault: ' + f(o));
+      assert.ok(Math.abs(z.hole) <= Math.abs(o.hole) + 0.1 && Math.abs(z.lhole) <= Math.abs(o.lhole) + 0.1 && Math.abs(z.rep) < Math.abs(o.rep) && Math.abs(z.skip) < Math.abs(o.skip), 'phase ' + ph + ', ?mutelag=0 is no worse than today: ' + f(z));
+    }
+    // wired to the dials, never learned
+    assert.match(html, /this\.post\(\{ op: 'engage', gen: this\._gen, at: VINYL\._handoverAt\(\) \}\);\s*VINYL\._mute\(true\);/);
+    assert.match(html, /this\.post\(this\.song\(\) \? \{ op: 'release', at: VINYL\._handoverAt\(\) \} : \{ op: 'release' \}\);\s*if \(this\.song\(\)\) VINYL\._mute\(false\);/);
+    assert.match(html, /_edgeOf\(d\)\{ return vinylSongEdge\(d\.a\.currentTime, d\.a\.playbackRate \|\| 1, IOS_TAP_LAG\); \}/);
+    assert.match(html, /_handoverAt\(\)\{ return AE\.ctx \? vinylHandoverAt\(AE\.ctx\.currentTime, IOS_MUTE_LAG\) : 0; \}/);
+    assert.match(html, /const m = \{ op: 'clock', at: this\._edgeOf\(d\), rate: d\.a\.playbackRate \|\| 1, hard: !!hard \};/, 'hard and soft clocks alike are led');
+  });
+  test('song tape: the let-go waits for the moment the unmute is heard, and a grab inside it re-takes the record without a dip', () => {
+    const SR = 48000, T = S.makeVinylSong(SR, new Int16Array(SR * 10).fill(16384), null, SR), L = [];
+    let now = 0;
+    const run = k => { for (let j = 0; j < k; j++){ const a = new Float32Array(128); S.vinylSongProcess(T, a, new Float32Array(128), 128, now); L.push(...a); now += 128 / SR; } };
+    S.vinylSongCommand(T, { op: 'clock', at: 2, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage', gen: 1, at: 0.012 });
+    run(20);
+    const i0 = Math.round(0.012 * SR);
+    assert.ok(L.slice(0, i0).every(v => v === 0) && L[i0] > 0 && L[i0 + 300] > 0.49, 'the tape waits for its moment, and opens on it, to the sample');
+    const ir = L.length, tr = now;
+    S.vinylSongCommand(T, { op: 'release', at: tr + 0.012 });
+    run(3);                                                     // 8 ms: still inside the wait
+    assert.ok(L.slice(ir).every(v => Math.abs(v - 0.5) < 1e-6), 'the let-go holds the level until its moment');
+    S.vinylSongCommand(T, { op: 'clock', at: 2.5, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage', gen: 2, at: now + 0.012 });
+    run(20);
+    assert.ok(L.slice(ir).every(v => v > 0.49) && T.engaged && T.gain === 1, 'a grab inside it: no dip, min ' + Math.min(...L.slice(ir)).toFixed(3));
+    S.vinylSongCommand(T, { op: 'release', at: now + 0.012 });
+    const ie = L.length; run(20);
+    let j = ie; while (j < L.length && L[j] > 0.5 - 1e-6) j++;
+    assert.ok(Math.abs(j - ie - 0.012 * SR) <= 1 && L.slice(j + 300).every(v => v === 0), 'and the next let-go fades out on its moment (a sample of the clock\'s rounding): ' + (j - ie) + ' samples');
+  });
   test('song tape: a slower deck moves the edge slower, and no tape is silence, not a crash', () => {
     const V = { S: S.makeVinylSong(sr, tape(tsr * 4), null, tsr), vinylSongProcess: S.vinylSongProcess };
     S.vinylSongCommand(V.S, { op: 'clock', at: 0, rate: 0.5, hard: true });
@@ -10748,8 +10953,29 @@ await Promise.all(pending);
     for (let i = 0; i < 8; i++) p.process([], [out]);
     assert.ok(Math.abs(frameOf(out[0][127]) - (tsr + 8 * 128 * tsr / sr)) < 8, 'it plays the song at the playhead');
     p.port.onmessage({ data: { op: 'eject' } });
-    p.process([], [out]);
-    assert.ok(out[0].every(v => v === 0), 'ejected: silence');
+    // engaged, an eject performs the release's fade first (it used to cut the tape dead), then lets the tape go
+    const tail = []; for (let i = 0; i < 4; i++){ p.process([], [out]); tail.push(...out[0]); }
+    let step = 0; for (let i = 1; i < tail.length; i++) step = Math.max(step, Math.abs(tail[i] - tail[i - 1]));
+    assert.ok(Math.abs(tail[0]) > 0.1 && step < 0.01, 'faded out, not cut: first ' + tail[0].toFixed(3) + ', worst step ' + step.toFixed(4));
+    assert.ok(tail.slice(-128).every(v => v === 0) && p.S === null, 'ejected: silence, and the tape let go');
+    /* THE BOOTH CLOSING drops the hand (a release timed to the unmute's moment)
+       and ejects in the same task: the eject waits for that fade */
+    const reg2 = {};
+    const setT = new Function('AudioWorkletProcessor', 'registerProcessor', 'sampleRate', 'var currentTime = 0;\n' + src + '\nreturn v => { currentTime = v; };')(AWP, (n, c) => { reg2[n] = c; }, sr);
+    const q = new reg2['mb8-vinyl-song'](), o2 = [new Float32Array(128), new Float32Array(128)], heard = [];
+    let t = 0;
+    const blk = k => { for (let i = 0; i < k; i++){ setT(t); q.process([], [o2]); heard.push(...o2[0]); t += 128 / sr; } };
+    q.port.onmessage({ data: { op: 'tape', L: tape(tsr * 2), R: null, sr: tsr } });
+    q.port.onmessage({ data: { op: 'clock', at: 1, rate: 1, hard: true } });
+    q.port.onmessage({ data: { op: 'engage' } });
+    blk(8);
+    const at = t + 0.012, h0 = heard.length;
+    q.port.onmessage({ data: { op: 'release', at } }); q.port.onmessage({ data: { op: 'eject' } });
+    blk(12);
+    const k0 = h0 + Math.round(0.012 * sr);
+    assert.ok(heard.slice(h0, k0 - 1).every(v => v > 0.7), 'the tape plays on to its moment');
+    let st2 = 0; for (let i = h0; i < heard.length; i++) st2 = Math.max(st2, Math.abs(heard[i] - heard[i - 1]));
+    assert.ok(st2 < 0.01 && heard.slice(-128).every(v => v === 0) && q.S === null, 'then fades out and is let go: worst step ' + st2.toFixed(4));
   });
   test('deck processor: a torn-down chain says bye, and the processor lets its rings go and stops running', () => {
     const src = S.vinylWorkletSource();
