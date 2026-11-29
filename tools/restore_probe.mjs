@@ -15,6 +15,20 @@
  *   boot      a saved set, then a reload INSIDE the boot window: the catalog is
  *             held back 4 s and the page reloaded again 1.5 s in, while the
  *             queue is still empty. The stored set must survive it whole.
+ *   clone     the pages that are NOT a restart: a stage window, a corner window
+ *             (a frame) and a duplicated booth all find a mark in the
+ *             sessionStorage they share or inherit, and none may log a restart,
+ *             count one, or take the booth's mark. Then a kill is named
+ *             exactly once.
+ *
+ * A KILL, HERE, is a document that goes without a word: what its pagehide and
+ * hidden handlers would do on the way out (take the mark away, save, write the
+ * session mirror) is disarmed first, then the tab reloads. The mark stays,
+ * nothing newer than the last timed write is kept, and the old document's lock
+ * is let go as it is destroyed — what an iOS WebContent kill leaves behind.
+ * (CDP Page.crash is the truer kill, but a crashed page cannot be driven again
+ * from here: Playwright refuses every call on it, a navigation included; and a
+ * capturing listener cannot stop pagehide ahead of the page's own.)
  *
  *   node tools/restore_probe.mjs <mix fixture dir> [--only pagehide,boot] [--runs 5]
  *   (build the fixture with tools/make_mix_fixture.py; docs/index.html is copied in)
@@ -147,7 +161,63 @@ async function modeBoot(){
   await ctx.close();
 }
 
-const MODES = { pagehide: modePagehide, boot: modeBoot };
+async function kill(page){
+  await page.evaluate(() => {
+    aliveMark();
+    const rm = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function(k){ if (k !== 'mb8_alive') return rm.call(this, k); };
+    PERSIST.save = () => {};
+    if (PERSIST.mirror) PERSIST.mirror = () => {};
+  });
+  await page.reload();
+}
+
+async function modeClone(){
+  console.log('clone — screens, corner windows and copies are not restarts; a kill is, once');
+  const ctx = await newCtx();
+  const page = await ctx.newPage();
+  await page.goto(base); await booted(page);
+  await playFresh(page, 1.5);
+  const count = () => page.evaluate(() => Number(localStorage.getItem('mb8_restarts')) || 0);
+  const mark = p => p.evaluate(() => JSON.parse(sessionStorage.getItem('mb8_alive') || 'null'));
+  // (written to run against a build without ALIVE too — 7aa26f4 — for the before figure)
+  const boothId = await page.evaluate(() => typeof ALIVE !== 'undefined' ? ALIVE.id : null);
+  const verdictOf = p => p.evaluate(async () => { if (typeof ALIVE === 'undefined') return null; await ALIVE.ready; return ALIVE.verdict; });
+  const n0 = await count();
+  // a stage window, opened from the booth: it inherits the booth's sessionStorage, mark and all
+  const [scr] = await Promise.all([ctx.waitForEvent('page'), page.evaluate(() => { STAGE.wins.push(window.open(STAGE.url(1, 1, false, 's1'), 'mb8stage1', 'width=640,height=360')); })]);
+  await booted(scr); await sleep(800);
+  R('a stage window logs no restart', (await count()) === n0 && !(await verdictOf(scr)), `count ${n0} → ${await count()}`);
+  // a corner window: a frame in the booth's own page, sharing its sessionStorage
+  await page.evaluate(() => STAGE.openPip({ n: 1 }));
+  await page.waitForFunction(() => STAGE.pips.length > 0, null, { timeout: 10000 }); await sleep(2500);
+  let m = await mark(page);
+  R('a corner window logs no restart and leaves the booth\'s mark alone', (await count()) === n0 && !!m && (!boothId || m.id === boothId) && m.playing === true,
+    `count ${await count()}, mark ${m ? (!boothId || m.id === boothId ? 'the booth\'s' : 'another page\'s') + (m.playing ? ', playing' : ', idle') : 'gone'}`);
+  await page.evaluate(() => STAGE.stop()); await sleep(800);
+  m = await mark(page);
+  R('the booth\'s mark survives the stage stopping', !!m && (!boothId || m.id === boothId), m ? 'kept' : 'gone');
+  try { await scr.close(); } catch (e){}
+  await sleep(3200);                         // the activity log's own save has run
+  const opened = await page.evaluate(async () => ((await DB.kvGet('activity')) || []).filter(e => /^Opened/.test(e.m)).map(e => e.n || 1));
+  R('the stored activity is the booth\'s own (no screen wrote over it)', opened.length === 1 && opened[0] === 1, 'Opened ×' + opened.join('+'));
+  // a duplicated booth: a window.open copy of the booth's own address inherits the mark while the booth lives
+  const [dup] = await Promise.all([ctx.waitForEvent('page'), page.evaluate(() => { window.open(location.href, '_blank'); })]);
+  await booted(dup); await sleep(1000);
+  const dupN = await dup.evaluate(() => ACTIVITY.list.filter(e => /restarted this page on its own/.test(e.m)).length);
+  R('a duplicated booth logs no restart', !dupN && (await count()) === n0, `count ${n0} → ${await count()}`);
+  await dup.close();
+  // and a real kill: the page vanishes without its pagehide (see kill())
+  await kill(page);
+  await booted(page); await verdictOf(page);
+  const named = await page.evaluate(() => ACTIVITY.list.filter(e => /restarted this page on its own/.test(e.m)).map(e => e.m));
+  const playing = named.length === 1 && /, playing/.test(named[0]);
+  R('a real kill is named exactly once', playing && (await count()) === n0 + 1,
+    `count ${n0} → ${await count()}, logged ${named.length}×, ${playing ? 'playing' : 'not playing'}`);
+  await ctx.close();
+}
+
+const MODES = { pagehide: modePagehide, boot: modeBoot, clone: modeClone };
 for (const [name, run] of Object.entries(MODES)){
   if (ONLY.length && !ONLY.includes(name)) continue;
   try { await run(); } catch (e){ R(name + ' ran to the end', false, e.message.split('\n')[0]); }

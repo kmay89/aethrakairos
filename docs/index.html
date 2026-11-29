@@ -7166,11 +7166,25 @@ function lessonDue(o){
 function restartVerdict(o){
   const s = o || {};
   if (s.updatedFrom) return null;                    // our own swap coming back — not a restart
+  /* NOT EVERY PAGE THAT FINDS A MARK WAS RESTARTED. A stage screen runs no set,
+     and a corner window is a frame sharing the booth's sessionStorage — every
+     one of them booted believing the browser had restarted it, and the count
+     climbed with each screen lit. A duplicated tab (or a window.open copy)
+     inherits a COPY of the mark from a booth that is still alive: a mark whose
+     owner still holds its lock is a copy, not a kill. */
+  if (s.role === 'screen' || s.isFrame || s.ownerAlive) return null;
   const a = s.alive;
   if (!a || typeof a !== 'object') return null;
   const at = Number(a.t), now = Number(s.now);
   const ageMs = (Number.isFinite(at) && Number.isFinite(now)) ? Math.max(0, now - at) : NaN;
   return { reason: 'browser', ageMs, build: String(a.b || ''), cur: String(a.cur || ''), playing: !!a.playing };
+}
+// the recent restarts, oldest first and capped: what the restore's loop guard reads
+const RESTART_KEEP = 8;
+function restartTimes(prev, now){
+  const list = (Array.isArray(prev) ? prev : []).map(x => x == null ? NaN : Number(x)).filter(Number.isFinite);
+  if (Number.isFinite(Number(now))) list.push(Number(now));
+  return list.slice(-RESTART_KEEP);
 }
 /* SHOULD THIS OFFER STAND? The rule that was missing, and the reason a card could
    reappear forever: A DIFFERENCE IS NOT A NEWER BUILD. But the converse trap is
@@ -14485,8 +14499,13 @@ const ACTIVITY = {
   },
   // one write per few seconds however chatty the app gets: a log that costs a
   // transaction per played track would be a worse citizen than no log at all
+  /* A STAGE SCREEN KEEPS ITS LINES TO ITSELF. Its log and the booth's are one
+     IndexedDB key on one origin, and a screen (a TV window, a corner window)
+     writing its own list over the booth's ate the booth's record — "Opened",
+     once per screen, where the booth's last hour had been. */
+  _keeps(){ try { return stageRole(location.search).role !== 'screen'; } catch (e){ return true; } },
   _queueSave(){
-    if (this._pending) return;
+    if (this._pending || !this._keeps()) return;
     this._pending = true;
     clearTimeout(this._saveT);
     this._saveT = setTimeout(() => {
@@ -14515,7 +14534,7 @@ const ACTIVITY = {
   },
   clear(){
     this.list = [];
-    try { DB.kvSet('activity', []).catch(() => {}); } catch (e){}
+    if (this._keeps()) try { DB.kvSet('activity', []).catch(() => {}); } catch (e){}
     this.render();
   },
   _open(){
@@ -28075,31 +28094,80 @@ try {
    ("the browser restarted the page") instead of "it just refreshed", and the
    count in localStorage makes a pattern visible in the activity panel. */
 const ALIVE_KEY = 'mb8_alive';
+/* A PAGE'S PROOF OF LIFE. The mark says a page was here; the lock says it still
+   is. Each page takes a Web Lock named for its own id and holds it for as long
+   as it lives — the browser lets go of it when the page goes, a kill included —
+   so a boot handed a mark whose lock is still held (a duplicated tab, a
+   window.open copy: both inherit the sessionStorage) knows the page that wrote
+   it is alive in another tab, and says nothing. `ready` settles with the
+   verdict once that is known; the restore reads it. Without Web Locks (iOS
+   before 15.4) the role check alone decides. */
+const ALIVE = {
+  id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+  verdict: null, ready: Promise.resolve(null), _release: null,
+  hold(){
+    try {
+      if (this._release || !navigator.locks || !navigator.locks.request) return;
+      navigator.locks.request('mb8-alive:' + this.id, () => new Promise(res => { this._release = res; })).catch(() => {});
+    } catch (e){}
+  },
+  // let go in pagehide: a held lock would keep the page out of the back-forward cache
+  letGo(){ const r = this._release; this._release = null; if (r) try { r(); } catch (e){} },
+  async held(id){
+    try { const q = await navigator.locks.query(); return (q.held || []).some(l => l.name === 'mb8-alive:' + id); }
+    catch (e){ return false; }
+  },
+};
 function aliveMark(){
   try {
     const cur = (typeof player !== 'undefined' && player.tracks) ? player.tracks[player.cur] : null;
-    sessionStorage.setItem(ALIVE_KEY, JSON.stringify({ t: Date.now(), b: MB8_BUILD,
+    sessionStorage.setItem(ALIVE_KEY, JSON.stringify({ t: Date.now(), b: MB8_BUILD, id: ALIVE.id,
       cur: cur ? String(cur.title || '') : '', playing: !!(typeof player !== 'undefined' && player.playing) }));
   } catch (e){}
 }
-(function(){
+/* ONLY THE BOOTH KEEPS A MARK. A stage screen and a corner window (a frame in
+   the booth's own page, sharing its sessionStorage) wrote theirs into the same
+   key — the booth's mark flipped between idle and playing, and was taken away
+   by a corner window's pagehide when the stage stopped. stageRole is the
+   hoisted function: `const STAGE` is declared far below, and reading it here
+   would throw. */
+if (stageRole(location.search).role !== 'screen' && window.top === window) (function(){
   let prior = null;
   try { prior = JSON.parse(sessionStorage.getItem(ALIVE_KEY) || 'null'); } catch (e){}
-  const v = restartVerdict({ alive: prior, updatedFrom: !!window.__mb8SwapReturn, now: Date.now() });
-  if (v){
+  ALIVE.hold();
+  const name = ownerAlive => {
+    const v = restartVerdict({ alive: prior, updatedFrom: !!window.__mb8SwapReturn, now: Date.now(), ownerAlive });
+    ALIVE.verdict = v;
+    if (!v) return null;
     let n = 0;
-    try { n = (Number(localStorage.getItem('mb8_restarts')) || 0) + 1; localStorage.setItem('mb8_restarts', String(n)); } catch (e){}
+    try {
+      n = (Number(localStorage.getItem('mb8_restarts')) || 0) + 1; localStorage.setItem('mb8_restarts', String(n));
+      let at = []; try { at = JSON.parse(localStorage.getItem('mb8_restarts_at') || '[]'); } catch (e){}
+      v.times = restartTimes(at, Date.now());
+      localStorage.setItem('mb8_restarts_at', JSON.stringify(v.times));
+    } catch (e){}
     const ago = Number.isFinite(v.ageMs) ? activityAgo(v.ageMs) : '?';
     ACTIVITY.log('system', T('The browser restarted this page on its own (not an update) — last seen alive {ago}{playing}{cur} · {n} such restarts on this device', {
       ago, n, playing: v.playing ? T(', playing') : '', cur: v.cur ? T(' “{title}”', { title: v.cur }) : '' }));
     toast(v.playing
       ? T('The browser restarted this page on its own — your place was kept. Tap <b>play</b> to pick the set back up.')
       : T('The browser restarted this page on its own — your place was kept.'));
-  }
+    return v;
+  };
+  /* asked twice, a quarter second apart: the page the browser is tearing down
+     can still hold its lock for a moment, and that is a restart, not a copy */
+  if (prior && prior.id && navigator.locks && navigator.locks.query){
+    ALIVE.ready = (async () => {
+      let owner = await ALIVE.held(prior.id);
+      if (owner){ await new Promise(r => setTimeout(r, 250)); owner = await ALIVE.held(prior.id); }
+      return name(owner);
+    })();
+  } else ALIVE.ready = Promise.resolve(name(false));
   aliveMark();
   setInterval(aliveMark, 5000);
-  window.addEventListener('pagehide', () => { try { sessionStorage.removeItem(ALIVE_KEY); } catch (e){} });
-  window.addEventListener('pageshow', aliveMark);   // back out of the page cache: alive again
+  window.addEventListener('pagehide', () => { try { sessionStorage.removeItem(ALIVE_KEY); } catch (e){} ALIVE.letGo(); });
+  // back out of the page cache: alive again, and holding its lock again
+  window.addEventListener('pageshow', ev => { if (ev.persisted) ALIVE.hold(); aliveMark(); });
 })();
 setInterval(maybeAutoApply, 5000);
 el.btnUpdate.addEventListener('click', () => updateCardOpen(!document.getElementById('updateCard').classList.contains('in')));

@@ -66,6 +66,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' stageGrid, stageSlice, stageRole, stageApplyFeat, stageOffset, STAGE_FIELDS,' +
   ' stageRect, stageBounds, stageOrder, stageLayout, stageMoved, stageResolveRects, stageHandLocal, stagePlan,' +
   ' stageCodeTidy, stageCodeIs, stageNetWall, crowdPack, crowdClamp, stageSpread,' +
+  ' restartTimes, RESTART_KEEP,' +
   ' DMX_FIXTURES, DMX_ROLES, MYSTIC_COLORS, DMX_STROBE_MAX_HZ, dmxProfile, dmxWire, dmxFootprint,' +
   ' dmxModeOf, dmxPatch, dmxUniverseUsed, dmxIntent, dmxStrobeHz, dmxNearestColor,' +
   ' dmxAutoAddress, dmxOverlaps, dmxDialPlan,' +
@@ -7703,6 +7704,30 @@ test('a boot that finds the alive mark names a restart the browser made', () => 
   assert.equal(v.cur, 'Möbius Walking'); assert.equal(v.playing, true); assert.equal(v.build, 'b1');
   assert.ok(Number.isNaN(R({ alive: { t: 'no' }, now }).ageMs), 'an unreadable mark still names the restart, just not its age');
   assert.equal(R({ alive: 'junk', now }), null, 'a mark that is not a record is ignored');
+});
+
+test('no phantom restarts: a screen, a corner window and a duplicated tab are not a browser restart', () => {
+  const R = S.restartVerdict, now = 1_000_000, alive = { t: now - 4000, id: 'k1', playing: true };
+  assert.equal(R({ alive, now, role: 'screen' }), null, 'a stage screen runs no set');
+  assert.equal(R({ alive, now, isFrame: true }), null, 'a corner window shares the booth\'s sessionStorage');
+  assert.equal(R({ alive, now, ownerAlive: true }), null, 'a mark whose owner still holds its lock is a copy');
+  assert.ok(R({ alive, now, role: 'booth', isFrame: false, ownerAlive: false }), 'the booth itself, killed: named');
+  // the recent restarts the loop guard reads: oldest first, capped, junk dropped
+  const T = S.restartTimes;
+  assert.deepEqual(T(null, 5), [5]);
+  assert.deepEqual(T([1, 'x', 2, null], 3), [1, 2, 3], 'unreadable entries are dropped');
+  const many = Array.from({ length: 20 }, (_, i) => i);
+  assert.equal(T(many, 99).length, S.RESTART_KEEP);
+  assert.equal(T(many, 99).at(-1), 99, 'the newest is kept');
+  // the alive block runs only in the booth's own top window, and never reads STAGE (declared far below: a TDZ throw)
+  const blk = html.slice(html.indexOf("const ALIVE_KEY = 'mb8_alive';"), html.indexOf('setInterval(maybeAutoApply, 5000);'));
+  assert.ok(blk.includes("if (stageRole(location.search).role !== 'screen' && window.top === window) (function(){"));
+  assert.ok(!/\bSTAGE\./.test(blk.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')), 'no STAGE in the alive block');
+  assert.ok(/held\(prior\.id\)[\s\S]*setTimeout\(r, 250\)[\s\S]*held\(prior\.id\)/.test(blk), 'the lock is asked twice: a dying page lets go late');
+  assert.ok(/pagehide[^\n]*ALIVE\.letGo\(\)/.test(blk), 'let go in pagehide, so the page can enter the back-forward cache');
+  // a screen keeps its activity lines in memory: the shared store is the booth's
+  const act = html.slice(html.indexOf('const ACTIVITY = {'), html.indexOf('const ACTIVITY = {') + 4000);
+  assert.ok(/_queueSave\(\)\{\s*if \(this\._pending \|\| !this\._keeps\(\)\) return;/.test(act));
 });
 
 // ---------------------------------------------------------------- the piano inside the ∞
