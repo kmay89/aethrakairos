@@ -13984,7 +13984,7 @@ test('pressGate: a hidden track change ejects only; the show presses; a closed b
    that can be held open), so what a locked iPhone does on a track change is
    what this reads — not a copy of it. */
 function pressRig(){
-  const src = html.slice(html.indexOf('  pressSong(){'), html.indexOf("  // the element's playhead, to the tape"));
+  const src = html.slice(html.indexOf('  pressSong(){'), html.indexOf('  _clock(hard){'));   // pressSong, _pressLater, ejectSong: everything up to the tape's clock
   const log = { fetched: [], decoded: [], posts: [], timers: [], drops: 0 };
   const ranges = { length: 1, start: () => 0, end: () => 200 };
   const deck = { a: { duration: 200, currentTime: 10, buffered: ranges } };
