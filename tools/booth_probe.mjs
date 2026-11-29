@@ -839,6 +839,70 @@ R('…and the element lands within a seek of it', !cue.bad && isFinite(cue.landE
   cue.bad ? 'no cue' : 'landed ' + (cue.landErr * 1000).toFixed(0) + ' ms from the cue · beat phase off by ' + (cue.phaseErr * 1000).toFixed(0) + ' ms');
 await deckHeld(jumpId);
 
+/* THE BOOTH CLOSING UNDER A SCRUB. A lane or a deck-wave strip held as Esc
+   closed the booth went on seeking the record on air: after boothOut's 320 ms
+   the panel is display:none, its rect 0 px at the origin, and every move read
+   against it. Each case waits 500 ms past the key (at +80 ms the rect is still
+   drawn, and an early move passes on the old code too), then moves — once
+   where the hand was, once where a 0 px rect reads as the lane — and counts
+   the 'seeking' events on the record after the close. */
+console.log('\nthe booth closing under a scrub — the record on air is never sought by a hand that has gone');
+const closeCase = async which => {
+  // opened the way a hand opens it, with D: the key pokes the chrome, and a booth opened by toggle(true)
+  // alone in a room gone zen is transparent to the pointer (#booth is .chrome)
+  await page.evaluate(() => {
+    for (const id of ['help', 'overflow']){ const n = document.getElementById(id); if (n) n.classList.remove('open'); }
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    const lg = document.querySelector('#langGate .lg-opt.lean'); if (lg) lg.click();   // a first visit's gate sits over the booth
+  });
+  if (!(await page.evaluate(() => BOOTH.open))){ await page.keyboard.press('d'); await page.waitForTimeout(800); }
+  await page.evaluate(() => { if (typeof pokeChrome === 'function') pokeChrome(); });   // what any key or move does: the chrome is awake
+  const s = await page.evaluate(async which => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    if (!BOOTH.open){ BOOTH.toggle(true); await sleep(700); }
+    const slot = AE.active, d = AE.decks[slot];
+    try { d.a.currentTime = 5; } catch (e){}      // far from the end, where the deck watchdog above would seek
+    await sleep(400);
+    BOOTH.draw();
+    window.__seeks = [];
+    if (!d._probeSeekTap){ d._probeSeekTap = true; d.a.addEventListener('seeking', () => window.__seeks.push({ t: performance.now(), open: BOOTH.open })); }
+    if (which === 'lane'){
+      const L = BOOTH._laneA, cv = el.boothCv, r = cv.getBoundingClientRect();
+      if (!L) return null;
+      const px = r.left + L.x + L.w * 0.3, py = r.top + L.y + L.h / 2;
+      for (let k = 0; k < 40 && document.elementFromPoint(px, py) !== cv; k++) await sleep(100);   // a real pointer must reach it
+      return { ok: !!(L.deck && L.dur > 0) && document.elementFromPoint(px, py) === cv, top: (n => n ? (n.id ? '#' + n.id : n.tagName + '.' + n.className) : null)(document.elementFromPoint(px, py)), zen: document.body.classList.contains('zen'), open: BOOTH.open, px, py, zx: L.x + L.w * 0.6, zy: L.y + L.h / 2, slot, w: r.width };
+    }
+    if (DECKWAVE.stripModeOf(slot) !== 'scrub') DECKWAVE.toggleStripMode(slot);
+    BOOTH.draw();
+    const g = DECKWAVE._geom, cv = el.boothWave, r = cv.getBoundingClientRect(), yTop = slot ? g.yB : 0;
+    if (!g) return null;
+    const px = r.left + g.w * 0.5, py = r.top + yTop + g.sh * 0.5;
+    for (let k = 0; k < 40 && document.elementFromPoint(px, py) !== cv; k++) await sleep(100);
+    return { ok: DECKWAVE.stripModeOf(slot) === 'scrub' && document.elementFromPoint(px, py) === cv, top: (n => n ? (n.id ? '#' + n.id : n.tagName + '.' + n.className) : null)(document.elementFromPoint(px, py)), zen: document.body.classList.contains('zen'), open: BOOTH.open, px, py, zx: g.w * 0.5, zy: yTop + g.sh * 0.5, slot, w: r.width };
+  }, which);
+  if (!s || !s.ok) return { s, ran: false };
+  await page.mouse.move(s.px, s.py); await page.mouse.down();
+  await page.mouse.move(s.px + 4, s.py, { steps: 2 });   // the hand is really on it: a seek while the booth is open
+  await page.waitForTimeout(120);
+  await page.keyboard.press('Escape');
+  const closedAt = await page.evaluate(() => ({ t: performance.now(), open: BOOTH.open, before: window.__seeks.length }));
+  await page.waitForTimeout(500);
+  await page.mouse.move(s.px - 3, s.py, { steps: 2 });
+  await page.mouse.move(s.zx, s.zy, { steps: 3 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  const after = await page.evaluate(t => ({ late: window.__seeks.filter(k => k.t > t).length, all: window.__seeks.length,
+    rolling: !activeDeck().a.paused, scrubbing: FX._scrubbing != null }), closedAt.t);
+  return { s, closedAt, after, ran: true };
+};
+const lane = await closeCase('lane');
+R('lane A held as Esc closes the booth: no seek of the record on air after the close',
+  lane.ran && lane.closedAt.before > 0 && !lane.closedAt.open && lane.after.late === 0 && lane.after.rolling && !lane.after.scrubbing, JSON.stringify(lane));
+const strip = await closeCase('strip');
+R('the deck-wave strip in scrub mode, held as Esc closes the booth: no seek after the close',
+  strip.ran && strip.closedAt.before > 0 && !strip.closedAt.open && strip.after.late === 0 && strip.after.rolling, JSON.stringify(strip));
+
 R('no page errors across the run', errs.length === 0, errs.length + ' errors');
 console.log('\n' + pass + ' passed, ' + fail + ' failed, ' + open + ' tracked as open');
 await browser.close(); server.close();

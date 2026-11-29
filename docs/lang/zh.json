@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "已备好 · 按 PLAY 试听",
  "empty — LOAD a pick, or a pad": "空——LOAD 一首，或按一个打击垫",
  "fader {pct}% to B": "推子向 B {pct}%",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "DJ 台已关闭，推子停在向 B {pct}% 处——混音留在你的手放开的位置，直到 DJ 台里的自动把它接回去",
  "loaded · cued at {time}": "已载入 · 在 {time} 备好",
  "nothing to cue — LOAD a pick, or a pad": "没有可 Cue 的——LOAD 一首，或按一个打击垫",
  "nothing to play — LOAD a pick, or a pad": "没有可播放的——LOAD 一首，或按一个打击垫",

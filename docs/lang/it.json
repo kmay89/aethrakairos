@@ -1753,6 +1753,7 @@
  "cued · PLAY to audition": "pronta · PLAY per ascoltarla",
  "empty — LOAD a pick, or a pad": "vuoto — LOAD una scelta, o un pad",
  "fader {pct}% to B": "fader al {pct}% verso B",
+ "Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back": "Cabina chiusa con il fader fermo al {pct}% verso B — il mix resta dove l’ha lasciato la tua mano finché AUTO, in cabina, non lo riprende",
  "loaded · cued at {time}": "caricata · pronta a {time}",
  "nothing to cue — LOAD a pick, or a pad": "niente su cui fare cue — LOAD una scelta, o un pad",
  "nothing to play — LOAD a pick, or a pad": "niente da riprodurre — LOAD una scelta, o un pad",

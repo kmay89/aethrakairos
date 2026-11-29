@@ -24,6 +24,8 @@
 //              hand's blend (its room cue withdrawn, its tempo kept); a pause stops both records
 //   the transport's own crossfade refuses a hand; PLAY under a handle resting at
 //              that deck's end takes the air
+//   the booth closing under the hand (Esc mid-drag) lets it go at once: the handle stays
+//              where the hand left it, a held blend is said, and it is no dead end for the auto-DJ
 //
 //   python3 tools/make_mix_fixture.py /tmp/mb8-mix && cp docs/three.min.js /tmp/mb8-mix/
 //   cp docs/index.html /tmp/mb8-mix/ && node tools/xfader_probe.mjs /tmp/mb8-mix
@@ -474,6 +476,130 @@ R('a loop held on the record on air, the other pushed across: the commit lets th
   JSON.stringify(held));
 R('…and the commit is a deck action, not a hand on the rack: the AUTO the user turned back on over the loop stays on',
   held.after.auto === true, JSON.stringify({ autoAfterCommit: held.after.auto }));
+
+// ---- 14 · THE BOOTH CLOSING UNDER THE HAND. Esc (or D) mid-drag hid the band under a gesture whose up
+//          never came: for 320 ms boothOut draws it transformed, then it is display:none and 0 px wide,
+//          and every later move read as B's end — the record on air silenced, or B committed on the up.
+//          Each case waits 450 ms after the key, past the animation (at +80 ms the rect is still 344 px,
+//          and a move that early passes even on the old code). These replay the four close scenarios
+//          the finder's fuzzer raised: a blend held at 0.5, a press with A alone on air, the trace
+//          (A on air, drawn to 0.3), and the long run after it (the held blend is no dead end).
+await page.evaluate(() => {
+  const an = AE.ctx.createAnalyser(); an.fftSize = 2048; an.smoothingTimeConstant = 0;
+  AE.master.connect(an);
+  window.__xfRms = () => { const b = new Float32Array(an.fftSize); an.getFloatTimeDomainData(b); let s = 0; for (const v of b) s += v * v; return Math.sqrt(s / b.length); };
+  window.__xfOut = async (n, ms) => { let sum = 0, lo = Infinity; for (let k = 0; k < n; k++){ const r = window.__xfRms(); sum += r; lo = Math.min(lo, r); await new Promise(q => setTimeout(q, ms)); } return { mean: +(sum / n).toFixed(4), min: +lo.toFixed(4) }; };
+});
+// A on air at rest, the booth open; B rolling a hand's record under the shut handle (or stopped: rollB false).
+// The booth is reopened the way a hand does it, with D: the key pokes the chrome, and a booth opened
+// by toggle(true) alone in a room gone zen stays transparent to the pointer (#booth is .chrome)
+const closeSetup = async rollB => {
+  if (!(await page.evaluate(() => BOOTH.open))){ await page.keyboard.press('d'); await page.waitForTimeout(700); }
+  return page.evaluate(async rollB => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    MIXER.setOn(false);
+    if (MIXER.phase !== 'idle') MIXER.cancel('probe');
+    for (let k = 0; k < 60 && AE.xfading; k++) await sleep(100);   // a transport fade still landing settles first
+    if (!BOOTH.open){ BOOTH.toggle(true); await sleep(600); }
+    if (AE.active !== 0){                         // a hand's commit puts deck A on air, wherever the checks above left it
+      DECKS.load(0, player.tracks[0]); await sleep(400); DECKS.play(0); await sleep(300);
+      DECKS.faderGrab(DECKS.fader.x); DECKS.faderMove(0); DECKS.faderRelease(); await sleep(400);
+    }
+    if (DECKS.fader.x !== 0 || DECKS.fader.mode !== 'rest'){ DECKS.faderGrab(DECKS.fader.x); DECKS.faderMove(0); DECKS.faderRelease(); }
+    try { AE.decks[0].a.currentTime = 2; } catch (e){}
+    const b = AE.decks[1];
+    if (rollB){ if (b.a.paused){ DECKS.load(1, player.tracks[1]); await sleep(400); DECKS.play(1); } }
+    else if (!b.a.paused) DECKS.pause(1);
+    await sleep(400);
+    // a real pointer must reach the band: whatever a key or a move raised over it is waited out (and named)
+    const xf = document.getElementById('xfader');
+    const name = n => n ? (n.id ? '#' + n.id : n.tagName.toLowerCase() + (n.className && typeof n.className === 'string' ? '.' + n.className.split(' ')[0] : '')) : null;
+    const over = () => { const q = xf.getBoundingClientRect(); return document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2); };
+    const first = name(over());
+    for (let k = 0; k < 60 && over() !== xf; k++) await sleep(100);
+    const r = xf.getBoundingClientRect();   // read once boothIn has landed: mid-animation the band is scaled
+    return { x: r.left, y: r.top, w: r.width, h: r.height, reach: XF_REACH, active: AE.active, fx: DECKS.fader.x, mode: DECKS.fader.mode,
+      rolling: [!AE.decks[0].a.paused, !b.a.paused], open: BOOTH.open, top: first === '#xfader' ? 'band' : first + ' → ' + (over() === xf ? 'band' : name(over())) };
+  }, rollB);
+};
+const closeRead = () => page.evaluate(async () => ({ x: +DECKS.fader.x.toFixed(3), hand: DECKS.fader.hand, mode: DECKS.fader.mode, active: AE.active,
+  rolling: AE.decks.map(d => !d.a.paused), faders: AE.decks.map(d => +d.fader.gain.value.toFixed(3)), out: await window.__xfOut(20, 15), open: BOOTH.open }));
+const heldSaid = () => page.evaluate(() => [...document.querySelectorAll('#toasts .toast')].map(t => t.textContent).concat(TOAST_HELD.map(h => h.html))
+  .some(t => /^Booth closed with the fader held at \d+% to B/.test(t)));
+// a hand on the band drawn to f, Esc, and fader.hand read before any further pointer event
+const dragThenEsc = async (s, f) => {
+  const cy = s.y + s.h / 2, at = k => s.x + s.reach + k * (s.w - 2 * s.reach);
+  await page.mouse.move(at(0), cy); await page.mouse.down();
+  if (f > 0){ await page.mouse.move(at(f), cy, { steps: 6 }); await page.waitForTimeout(150); }
+  const held = await page.evaluate(() => ({ hand: DECKS.fader.hand, x: +DECKS.fader.x.toFixed(3) }));
+  await page.keyboard.press('Escape');
+  const gone = await page.evaluate(() => ({ hand: DECKS.fader.hand, open: BOOTH.open }));
+  await page.waitForTimeout(450);
+  return { held, gone, cy, at };
+};
+{ // the blend held at 0.5 (xf-close-blend): the spec's case
+  const s = await closeSetup(true);
+  const g = await dragThenEsc(s, 0.5);
+  const said = await heldSaid();
+  await page.mouse.move(g.at(0.5) - 80, g.cy, { steps: 4 }); await page.mouse.up();
+  await page.waitForTimeout(300);
+  const a = await closeRead();
+  R('Esc mid-blend lets the hand go at once (fader.hand false before any further pointer event), and the held blend is said',
+    s.active === 0 && s.rolling[0] && s.rolling[1] && /band$/.test(s.top) && g.held.hand && Math.abs(g.held.x - 0.5) < 0.04 && !g.gone.hand && !g.gone.open && said,
+    JSON.stringify({ setup: s, held: g.held, gone: g.gone, said }));
+  R('…and a move and the up after the close read nothing: the blend stays at 0.5, A on air, both rolling at 0.707, the master sounding',
+    Math.abs(a.x - 0.5) < 0.03 && !a.hand && a.active === 0 && a.rolling[0] && a.rolling[1] && a.faders.every(v => Math.abs(v - Math.SQRT1_2) < 0.05) && a.out.mean > 0.003,
+    JSON.stringify(a));
+}
+{ // A alone on air, a press on the band, Esc, a move: A stays on air and sounding
+  const s = await closeSetup(false);
+  const g = await dragThenEsc(s, 0);
+  await page.mouse.move(g.at(0) + 120, g.cy, { steps: 4 }); await page.mouse.up();
+  await page.waitForTimeout(300);
+  const a = await closeRead();
+  R('A alone on air, the band pressed and the booth closed: the handle stays at A, the record on air sounding',
+    s.active === 0 && s.rolling[0] && !s.rolling[1] && s.top !== null && /band$/.test(s.top) && g.held.hand && !g.gone.hand && a.x === 0 && a.active === 0 && a.rolling[0] && a.faders[0] > 0.99 && a.out.mean > 0.003,
+    JSON.stringify({ setup: s, held: g.held, gone: g.gone, after: a }));
+}
+{ // the trace (xf-close-trace): A on air, the hand drew 0.3, Esc, then the hand went on to B's end and let go
+  const s = await closeSetup(true);
+  const g = await dragThenEsc(s, 0.3);
+  await page.mouse.move(g.at(1), g.cy, { steps: 6 }); await page.mouse.up();
+  await page.waitForTimeout(300);
+  const a = await closeRead();
+  R('the trace: drawn to 0.3 and closed, the hand gone at once; the moves to B\'s end after it change nothing — 0.3, faders 0.891 / 0.454, A on air',
+    s.active === 0 && /band$/.test(s.top) && g.held.hand && Math.abs(g.held.x - 0.3) < 0.04 && !g.gone.hand && Math.abs(a.x - 0.3) < 0.03 && a.active === 0 && a.rolling[0] && a.rolling[1]
+    && Math.abs(a.faders[0] - Math.cos(a.x * Math.PI / 2)) < 0.03 && Math.abs(a.faders[1] - Math.sin(a.x * Math.PI / 2)) < 0.03 && a.out.mean > 0.003,
+    JSON.stringify({ setup: s, held: g.held, gone: g.gone, after: a }));
+  // the long run after it (xf-close-long): the old code held the master at 0 for the rest of the record
+  const long = await page.evaluate(async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    MIXER.setOn(true);
+    const on = AE.active, d = AE.decks[on], cur0 = player.cur;
+    // the hand's record is re-cued, so the one on air is the first to run out: under load the hand's could
+    // end first, the handle go home, and the auto-DJ rightly mix the record on air out before its end
+    try { AE.decks[1 - on].a.currentTime = 2; d.a.currentTime = Math.max(0, d.a.duration - 5); } catch (e){}
+    await sleep(200);
+    const v = [], t0 = performance.now();
+    while (!d.a.ended && !d.a.paused && AE.active === on && performance.now() - t0 < 9000){ v.push(window.__xfRms()); await sleep(100); }
+    const end = { ended: d.a.ended, active: AE.active, x: +DECKS.fader.x.toFixed(3), hand: DECKS.fader.hand, phase: MIXER.phase };
+    await sleep(1500);
+    const next = { moved: player.cur !== cur0, cur: player.tracks[player.cur].title, playing: player.playing, active: AE.active, rolling: !activeDeck().a.paused,
+      x: +DECKS.fader.x.toFixed(3), mode: DECKS.fader.mode, out: await window.__xfOut(20, 15) };
+    let armed = false;
+    for (let k = 0; k < 100 && !armed; k++){ armed = MIXER.phase === 'armed' || MIXER.phase === 'running'; if (!armed) await sleep(100); }
+    let ran = MIXER.phase === 'running';
+    if (armed && !ran){
+      const nd = activeDeck(), exitAt = MIXER.exitTime(nd.a.duration, MIXER.plan, player.tracks[player.cur]);
+      if (exitAt - 1 > nd.a.currentTime){ try { nd.a.currentTime = exitAt - 1; } catch (e){} }
+      for (let k = 0; k < 120 && !ran; k++){ ran = MIXER.phase === 'running'; if (!ran) await sleep(100); }
+    }
+    return { n: v.length, quiet: v.filter(r => r < 0.002).length, mean: +(v.reduce((p, q) => p + q, 0) / Math.max(1, v.length)).toFixed(4), end, next, armed, ran };
+  });
+  R('…and the held blend is no dead end: the record on air sounds to its end, the next takes the air, and the transition after it is a mix again',
+    long.n >= 5 && long.quiet <= 3 && long.mean > 0.003 && long.next.moved && long.next.playing && long.next.rolling && long.next.out.mean > 0.003 && long.armed && long.ran,
+    JSON.stringify(long));
+}
 
 R('no page errors', errors === 0, errors + ' errors');
 console.log(`\n${results.filter(Boolean).length}/${results.length} crossfader checks passed`);

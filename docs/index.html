@@ -32253,8 +32253,18 @@ function wireBoothScrub(){
   const cv = el.boothCv;
   if (!cv) return;
   let id = null;
+  /* nothing here is a hand on a booth that is closing or gone: through the
+     320 ms boothOut the rect is still drawn but transformed, and after it the
+     panel is display:none and the rect is 0 px — a lane held as Esc or D
+     closed the booth went on seeking the record on air with every move */
+  const gone = () => {
+    if (!BOOTH.open) return true;
+    const r = cv.getBoundingClientRect();
+    return !(r.width > 0 && r.height > 0);
+  };
   // both lanes are scrub strips — a seek on their own deck, never under a running seam
   const at = ev => {
+    if (gone()) return null;
     const r = cv.getBoundingClientRect();
     const x = ev.clientX - r.left, y = ev.clientY - r.top;
     for (const L of [BOOTH._laneA, BOOTH._laneB]){
@@ -32275,6 +32285,8 @@ function wireBoothScrub(){
      because those are different gestures with different sounds. */
   const jogs = new Map();   // pointerId → deck: two fingers on two platters (one `jog` let the second finger erase the first hand's lift, and that record stayed stopped)
   const onJog = ev => {
+    // a press on a closing booth grabbed the record after VINYL.drop() let it go, and its moves scratched against a 0 px rect
+    if (gone()) return null;
     const r = cv.getBoundingClientRect();
     const x = ev.clientX - r.left, y = ev.clientY - r.top;
     for (let i = 0; i < 2; i++){
@@ -32355,6 +32367,20 @@ function wireBoothScrub(){
     if (liftJog(ev)) return;   // a scratch whose capture went: the lift that never came
     if (ev.pointerId === id){ id = null; FX._scrubbing = null; }
   });
+  /* THE BOOTH CLOSES UNDER THE HAND (BOOTH.toggle(false)): a lane's seek and
+     a platter's grab are let go of in the close itself — the up never comes
+     to a panel on its way out. The state is cleared first, so the
+     lostpointercapture the release raises finds nothing to lift; the records
+     in hand are VINYL.drop()'s, next in the same close. */
+  BOOTH._scrubLetGo = () => {
+    const held = [...jogs.keys()];
+    if (id != null){
+      held.push(id); id = null; FX._scrubbing = null;
+      if (typeof mediaSessionPosition === 'function') mediaSessionPosition();
+    }
+    if (jogs.size){ jogs.clear(); VINYL._cursor(); }
+    for (const p of held){ try { if (cv.hasPointerCapture(p)) cv.releasePointerCapture(p); } catch (e){} }
+  };
   // a wheel over a platter is a push of the record's edge: the motor briefly over or under speed — a pitch bend
   cv.addEventListener('wheel', ev => {
     const j = onJog(ev);
@@ -32496,9 +32522,17 @@ function wireDeckTransport(){
 function wireXfader(){
   const xf = el.xfader;
   if (!xf) return;
+  /* the hand's x on the rail — or null where there is no rail to read. Esc
+     or D mid-drag closed the booth: for 320 ms boothOut draws the band
+     transformed, then the panel is display:none and its rect 0 px wide, and
+     the old Math.max(1, …) floor read every move as clamp01(huge) — B's end.
+     The record on air went silent for the rest of its track, or the up
+     committed B. A closing booth freezes the handle where the hand left it. */
   const posOf = ev => {
+    if (!BOOTH.open) return null;
     const r = xf.getBoundingClientRect();
-    return clamp01((ev.clientX - r.left - XF_REACH) / Math.max(1, r.width - XF_REACH * 2));
+    if (!(r.width > XF_REACH * 2)) return null;
+    return clamp01((ev.clientX - r.left - XF_REACH) / (r.width - XF_REACH * 2));
   };
   const recentre = () => {
     DECKS.hand(); DECKS.fader.glide = 0;
@@ -32515,22 +32549,26 @@ function wireXfader(){
   xf.addEventListener('pointerdown', ev => {
     if (ev.pointerType === 'mouse' && ev.button !== 0) return;
     ev.preventDefault();
+    // a press on a closing booth is no hand (and a null passed on would read as A's end: +null is 0)
+    const x0 = posOf(ev);
+    if (x0 == null) return;
     try { xf.focus({ preventScroll: true }); } catch (e){}
     DECKS.hand();
-    const now = performance.now(), x0 = posOf(ev);
+    const now = performance.now();
     const dbl = xfaderDoubleTap({ dtMs: now - lastDown, x: x0, lastX, moved: lastMoved, curve: DECKS.fader.curve });
     lastDown = dbl ? -1e9 : now; lastX = x0; lastMoved = false;
     if (dbl){ recentre(); return; }
     DECKS.fader.glide = 0;
-    if (!DECKS.faderGrab(posOf(ev))){ toast(BOOTH.faderWhy()); return; }
+    if (!DECKS.faderGrab(x0)){ toast(BOOTH.faderWhy()); return; }
     id = ev.pointerId; xf._drag = true;
     try { xf.setPointerCapture(id); } catch (e){}
   });
   xf.addEventListener('pointermove', ev => {
     if (ev.pointerId !== id) return;
     ev.preventDefault();
-    DECKS.fader.glide = 0;
     const x = posOf(ev);
+    if (x == null) return;                                        // the booth is closing: the handle stays where it is
+    DECKS.fader.glide = 0;
     if (Math.abs(x - lastX) >= XF_DBL_REACH) lastMoved = true;   // a press that travelled is a stroke, not a tap
     DECKS.faderMove(x);
   });
@@ -32542,6 +32580,24 @@ function wireXfader(){
   };
   xf.addEventListener('pointerup', up);
   xf.addEventListener('pointercancel', up);
+  xf.addEventListener('lostpointercapture', up);   // a capture lost without an up (the band hidden, the pointer gone): the let-go that never came
+  /* THE BOOTH CLOSES UNDER THE HAND (BOOTH.toggle(false)): the handle is let
+     go of in the close itself, synchronously. Waiting for lostpointercapture
+     left fader.hand true — the auto-DJ held off for a hand that had gone —
+     until some later pointer event, if one ever came. The state is cleared
+     before the capture is released, so the up the release raises finds
+     nothing to do. The arbiter decides as for any let-go: a blend held
+     mid-way is a 'hold' (both records at the hand's blend, the auto-DJ off
+     until the handle is home); the verdict is returned so the close can say so. */
+  BOOTH._xfLetGo = () => {
+    if (id == null) return { act: 'none', slot: -1 };
+    const pid = id;
+    id = null; xf._drag = false;
+    const v = DECKS.faderRelease();
+    if (v.act === 'commit') BOOTH.handDone(v.slot);
+    try { if (xf.hasPointerCapture(pid)) xf.releasePointerCapture(pid); } catch (e){}
+    return v;
+  };
   xf.addEventListener('keydown', ev => {
     const k = ev.key, x = DECKS.fader.x, step = ev.shiftKey ? 0.10 : 0.02;
     let to = null;
@@ -32556,8 +32612,15 @@ function wireXfader(){
     ev.preventDefault(); ev.stopPropagation();
     BOOTH.nudgeFader(to);
   });
-  // a change the handlers above did not make (assistive tech stepping the slider): follow it
-  xf.addEventListener('input', () => { if (!xf._drag) BOOTH.nudgeFader(+xf.value / 1000); });
+  /* a change the handlers above did not make (assistive tech stepping the
+     slider): follow it — never on a closing booth. On a touch Chromium the
+     native range keeps tracking a finger the close has let go of, and its
+     input events went on moving (and could commit) the fader through the
+     300 ms boothOut. The value it left is written over on the next paint. */
+  xf.addEventListener('input', () => {
+    if (!BOOTH.open){ xf._v = -1; return; }
+    if (!xf._drag) BOOTH.nudgeFader(+xf.value / 1000);
+  });
   xf.addEventListener('contextmenu', ev => ev.preventDefault());
   if (el.xfAuto) el.xfAuto.addEventListener('click', () => {
     DECKS.hand();
@@ -33279,6 +33342,15 @@ function wireDeckWave(){
   const ptrs = new Map();
   let drag = null, pinch = null, lastTap = 0;
   const rel = ev => { const r = cv.getBoundingClientRect(); return { x: ev.clientX - r.left, y: ev.clientY - r.top }; };
+  /* no hand on a booth that is closing or gone: boothOut draws the strip
+     transformed for 320 ms, then the rect is 0 px — and the scrub's move has
+     no y to miss, so every move of a strip held through the close seeked the
+     record on air, and a press in the animation grabbed it after VINYL.drop() */
+  const gone = () => {
+    if (!BOOTH.open) return true;
+    const r = cv.getBoundingClientRect();
+    return !(r.width > 0 && r.height > 0);
+  };
   const letGo = t => {
     if (!drag) return;
     if (drag.scrub){ if (drag.deck === AE.active && typeof mediaSessionPosition === 'function') mediaSessionPosition(); }
@@ -33292,6 +33364,7 @@ function wireDeckWave(){
   cv.addEventListener('pointerdown', ev => {
     if (ev.pointerType === 'mouse' && ev.button !== 0) return;
     ev.preventDefault();
+    if (gone()) return;
     ptrs.set(ev.pointerId, rel(ev));
     try { cv.setPointerCapture(ev.pointerId); } catch (e){}
     if (ptrs.size === 2){
@@ -33326,7 +33399,7 @@ function wireDeckWave(){
     if (VINYL.for(deck).grabLine(ev.timeStamp, ev.pointerType)) drag = { id: ev.pointerId, x0: p.x, pps, deck, scrub: false };
   });
   cv.addEventListener('pointermove', ev => {
-    if (!ptrs.has(ev.pointerId)) return;
+    if (!ptrs.has(ev.pointerId) || gone()) return;
     ptrs.set(ev.pointerId, rel(ev));
     if (pinch && ptrs.size === 2){
       const [a, b] = [...ptrs.values()];
@@ -33351,6 +33424,18 @@ function wireDeckWave(){
       for (const e of (evs.length ? evs : [ev])) hand.moveLine(-(e.clientX - r.left - drag.x0) / drag.pps, e.timeStamp);
     }
   });
+  /* THE BOOTH CLOSES UNDER THE HAND (BOOTH.toggle(false)): the strip is let
+     go of in the close itself. The pointers, the pinch and the drag are
+     forgotten before the captures go, so the up or lostpointercapture the
+     release raises finds nothing. A record held on the line is not lifted
+     here: VINYL.drop() lets it go next in the same close, and a lift first
+     could post a throw on the way out. */
+  DECKWAVE.letGo = () => {
+    const held = [...ptrs.keys()];
+    if (drag && drag.scrub && drag.deck === AE.active && typeof mediaSessionPosition === 'function') mediaSessionPosition();
+    drag = null; pinch = null; ptrs.clear();
+    for (const p of held){ try { if (cv.hasPointerCapture(p)) cv.releasePointerCapture(p); } catch (e){} }
+  };
   const up = ev => {
     ptrs.delete(ev.pointerId);
     if (ptrs.size < 2) pinch = null;
@@ -33384,6 +33469,19 @@ const BOOTH = {
       else VINYL.install();                     // …and on the graph, both platters are seated (a rebuilt context included)
       this.draw();
     } else {
+      /* THE HANDS GO WITH THE BOOTH, before it hides. Esc or D in the middle
+         of a drag on the fader band, a lane, a platter or a wave strip never
+         brings that gesture's up: its moves went on reading a panel on its
+         way out (a 0 px rect is B's end to the band, a seek to the strips).
+         Each is let go of here, at once. A blend held mid-way is let go as
+         any hand lets go there — a 'hold', both records at the hand's blend
+         and the auto-DJ off until AUTO takes the handle home — and said, so
+         a mix left standing in a closed booth is never a mystery. */
+      const xv = this._xfLetGo ? this._xfLetGo() : null;
+      if (this._scrubLetGo) this._scrubLetGo();
+      if (DECKWAVE.letGo) DECKWAVE.letGo();
+      if (xv && xv.act === 'hold')
+        toast(T('Booth closed with the fader held at {pct}% to B — the mix stays where your hand left it until AUTO, in the booth, hands it back', { pct: Math.round(clamp01(DECKS.fader.x) * 100) }));
       // a real close, not a snap to display:none — boothOut plays while the
       // panel stays in the DOM, then it's actually hidden
       el.booth.classList.remove('open');
