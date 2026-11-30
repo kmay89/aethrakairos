@@ -31,6 +31,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' camelotParse, camelotCompat, tempoFoldRatio, SYNC_MAX_TEMPO, SYNC_VINYL_MAX, keyLockFor, planTransition, glideRates, SEAM_HOME_CENTS_PER_S, seamHomeSecs, seamHomeRate, driftTrim,' +
   ' mixMatchScore, chartSet, nextUp, energyArcBias, stemWindow, vocalClashBias,' +
   ' equalPowerXfade, xfadeCurve, seamOutHold, seamLeadAvail, seamPhaseTrim, seamPhaseErr, seamTake, seamNudge, seamBuffered, seamStreamReady, seamDeferBar, seamEntry, seamLeadFor, SEAM_LEAD, BEATMIX_LEAD,' +
+  ' seamBarBeat, seamBarErr, seamBarMiss, seamBarWrap,' +
   ' SEAM_CUE_S, SEAM_CUE_MIN, SEAM_CUE_TOL, SEAM_CUE_LAT, seamCueTarget, seamCuePoint, seamCueDue, seamCueStep, seamCueHolds, seamCueLearn,' +
   ' SEAM_SCENE, seamSceneCue, pinchDolly, ndcOf,' +
   ' XFADER_CUT_EDGE, XFADER_PARK, FADER_IDLE_S, xfaderGains, xfaderPosFromSeam, xfaderPosFromGains, xfaderArbiter, syncRateFor, faderIdleStop, XFADER_HOME, xfaderHeld, xfaderAutoTo, XFADER_STEP_ASIDE, xfaderCancelMode, deckSlot, seamPitchCarry, XF_DBL_MS, XF_DBL_REACH, xfaderDoubleTap, boothFaderKey,' +
@@ -718,6 +719,8 @@ function mixerRig(o){
   for (const k of ['keyLockFor', 'glideRates', 'seamPitchCarry', 'seamHomeSecs', 'seamHomeRate', 'xfaderCancelMode', 'XFADER_STEP_ASIDE',
     'clockReset', 'makeMediaClock', 'SEAM_CUE_LAT', 'clamp01', 'seamEntry', 'seamLeadFor', 'seamDeferBar', 'xfadeCurve', 'seamOutHold',
     'xfaderPosFromSeam', 'xfaderHeld', 'seamPhaseTrim', 'seamPhaseErr', 'seamNudge', 'MIX_STYLES', 'MIX_STYLE_ORDER', 'styleExitBase']) env[k] = S[k];
+  for (const k of ['seamBarErr', 'seamBarMiss', 'seamBarWrap', 'seamBarBeat', 'seamTake', 'equalPowerXfade', 'IOS_SEAM_SEEK', 'IOS_SEAM_SEEKS']) env[k] = S[k];   // the take (P9)
+  env.clamp = (v, a, b) => v < a ? a : (v > b ? b : v); env.ratesHeld = () => !!o.held;   // (o.held: an iPhone's decks in the graph)
   const M = new Function(...Object.keys(env), 'return ' + src + ';')(...Object.values(env));
   let arms = 0;
   Object.assign(M, { arm(){ arms++; }, _uncue(){}, _cueHolds: () => false, _cueStop(){}, _warmB(){}, _clearPreloadListener(){}, _armSampler(){} });
@@ -820,6 +823,74 @@ test('the mix tuner names the pair ahead: a running seam\'s next is the record t
   const p = run('running', 1);
   assert.ok(p.A.title === 'beta' && p.B.title === 'gamma', 'running: beta → gamma, never beta → beta (Save fix keyed the record to itself)');
   assert.match(html, /const plan = \(MIXER\.phase === 'armed' && MIXER\.plan && MIXER\.next !== -1\) \? MIXER\.plan/, 'the tuner reads the plan only while armed');
+});
+test('seamBarErr: unwrapped, in B\'s seconds, folded — a half-time pair reads the same whichever way its tempi are written', () => {
+  const p = { bpmA: 124, bpmB: 126, startA: 100, startB: 8 }, per = S.glideRates(124, 126, 0).rateB, onBar = tA => 8 + (tA - 100) * per;
+  assert.ok(Math.abs(S.seamBarErr(101, onBar(101), p)) < 1e-9, 'on its bar');
+  for (const late of [0.010, 0.30, 0.983]) assert.ok(Math.abs(S.seamBarErr(101, onBar(101) - late, p) - late) < 1e-9, late + ' s late reads ' + late + ' s (seamPhaseErr wraps 0.30 to a B 176 ms AHEAD)');
+  assert.ok(Math.abs(S.seamBarErr(101, onBar(101) + 0.02, p) + 0.02) < 1e-9, 'ahead: negative');
+  assert.ok(S.seamBarMiss(0.30, p) && S.seamBarMiss(-0.30, p) && !S.seamBarMiss(0.2, p) && !S.seamBarMiss(NaN, p), 'a miss is more than half a beat');
+  assert.ok(Math.abs(S.seamBarWrap(0.30, p) - S.seamPhaseErr(101, onBar(101) - 0.30, p)) < 1e-9, 'wrapped, it is the old phase error');
+  // folded: B's tempo written 70 or 140 against A at 140, or A written at 70 — one error, 250 ms
+  for (const [bpmA, bpmB] of [[140, 70], [140, 140], [70, 140], [70, 70]]){
+    const q = { bpmA, bpmB, startA: 50, startB: 10 }, r = S.glideRates(bpmA, bpmB, 0).rateB, tA = 50 + 3.3;
+    assert.ok(Math.abs(S.seamBarErr(tA, 10 + 3.3 * r - 0.25, q) - 0.25) < 1e-9, bpmA + '/' + bpmB + ': 250 ms late');
+    assert.ok(Math.abs(S.seamBarBeat(q) - 60 / 140 * (bpmA === 70 ? 2 : 1)) < 1e-9, 'B\'s beat, in A\'s octave');
+  }
+  assert.ok(Math.abs(S.seamPhaseErr(50 + 60 / 140, 10 + 60 / 140, { bpmA: 140, bpmB: 70, startA: 50, startB: 10 })) > 0.2, '(why: the unfolded phase reads a half-time pair on its bar half a beat out)');
+  assert.equal(S.seamBarErr(NaN, 1, p), null); assert.equal(S.seamBarErr(1, 1, { bpmA: 0, bpmB: 120 }), null);
+});
+/* the rig's B, `late` seconds of its own behind its bar (the plan's grid
+   relation), read twice by the sampler — what a start whole beats late looks like */
+function lateTake(o, late, f){
+  const r = mixerRig(o); r.arm(); r.M.fire(0);
+  const p = r.M.plan, per = S.glideRates(p.bpmA, p.bpmB, 0).rateB;
+  if (f != null) r.AE.ctx.currentTime = r.M.audioT0 + f * r.M.overlap;
+  const at = tA => p.startB + (tA - p.startA) * per - late;
+  r.read = (tA, l = late) => { r.A.a.currentTime = tA; r.B.a.currentTime = p.startB + (tA - p.startA) * per - l; r.M._sample(); };
+  r.want = at(99.96) + late;
+  if (o && o.before) o.before(r, at(99.96));
+  r.read(99.95); r.read(99.96);
+  return r;
+}
+test('the take is bar-true: a record whole beats late is sought (unheard) or rescued (heard) onto its own beat — never latched there', () => {
+  for (const [o, late] of [[{}, 0.30], [{ plan: { bpmA: 123.5, bpmB: 123.5 } }, 0.983]]){
+    const u = lateTake(o, late);
+    assert.ok(!u.M._latched && u.M._aligns === 1 && Math.abs(u.B.a.currentTime - u.want) < 1e-9, late + ' s, unheard: the take seeks it forward onto its bar · at ' + u.B.a.currentTime + ' want ' + u.want);
+    assert.ok(!(u.M._startLat > 0), '…and the learner refuses it (a start whole beats late is not a latency)');
+    const h = lateTake(o, late, 0.2);
+    assert.ok(!h.M._latched && h.M._rescued && h.M._aligns === 0 && Math.abs(h.B.a.currentTime - h.want) < 1e-9, late + ' s, heard: the one rescue, forward');
+  }
+  // on held rates the rescue aims as the take's own seek does: with the learned refill (it aimed at bare bNow + err)
+  const ios = lateTake({ held: true, before: r => { r.M._seekComp = 0.03; } }, 0.30, 0.2);
+  assert.ok(ios.M._rescued && Math.abs(ios.B.a.currentTime - (ios.want + 0.03)) < 1e-9, 'held: the rescue folds in _seekComp');
+});
+test('a bar-true miss with no lever left is latched on the wrapped error — the rescue spent, f past 0.35, or the aim off the end of the file', () => {
+  for (const [how, f, before] of [['the rescue spent', 0.2, r => { r.M._rescued = true; }], ['f past 0.35', 0.4, null],
+    ['the aim past B\'s end, unheard', null, (r, b) => { r.B.a.duration = b + 0.2; }], ['the aim past B\'s end, heard', 0.2, (r, b) => { r.B.a.duration = b + 0.2; }]]){
+    const r = lateTake({ before }, 0.30, f), stood = r.B.a.currentTime;
+    assert.ok(r.M._latched && r.M._pull === 0 && r.M._aligns === 0, how + ': latched (it never latched: the servo leaned B at its cap toward a beat it could not reach)');
+    assert.ok(r.B.a.currentTime === stood, how + ': nothing sought (a seek the file clamps is no align)');
+    r.read(99.97);
+    const beat = S.seamBarBeat(r.M.plan);
+    assert.ok(Math.abs(r.M._errs[0] - (0.30 - beat)) < 1e-9, how + ': the reads are re-windowed, and wrapped: the hold keeps the nearest beat');
+  }
+});
+test('every latch lets go of the pull — run()\'s hold of a take out of seeks too (B played the blend 15 % off and walked home from 0.852)', () => {
+  const r = mixerRig(); r.arm(); r.M.fire(0);
+  r.M._aligns = 3; r.M._pull = 0.08; r.M._errs = [0.002, 0.002, 0.002]; r.M.lastBeatCheck = -10;
+  r.at(0.1);
+  assert.ok(r.M._latched && r.M._pull === 0, 'latched with no pull');
+  assert.ok(Math.abs(r.B.a.playbackRate - 124 / 126) < 1e-9, 'B at the blend\'s rate, at once · ' + r.B.a.playbackRate);
+  // …and the sampler's own latches: on the bar, and once B is heard
+  for (const f of [null, 0.2]){
+    const q = lateTake({ before: q => { q.M._pull = 0.05; } }, f == null ? 0.001 : 0.012, f);
+    assert.ok(q.M._latched && q.M._pull === 0 && Math.abs(q.B.a.playbackRate - 124 / 126) < 1e-9, (f == null ? 'done' : 'heard') + ': latched, no pull');
+  }
+  // a miss is never latched by the hold while the sampler has a lever
+  const m = mixerRig(); m.arm(); m.M.fire(0);
+  m.M._aligns = 3; m.M._errs = [0.3, 0.3, 0.3]; m.M.lastBeatCheck = -10; m.at(0.01);
+  assert.ok(!m.M._latched, 'the hold leaves a miss to the sampler');
 });
 test('drift trim is proportional, clamped, and signed right', () => {
   assert.ok(S.driftTrim(0.01) > 0, 'behind → speed up');
@@ -13968,7 +14039,7 @@ test('the mixer on held rates: the take seeks with the learned refill, and a pul
   const smp = html.slice(html.indexOf('  _sample(){'), html.indexOf('  // where the seam is, for the sampler'));
   assert.ok(smp.includes('const held = ratesHeld();'), 'the sampler asks the one decider');
   assert.ok(smp.includes('{ tau, seekAbove: IOS_SEAM_SEEK, done: IOS_SEAM_SEEK, maxSeeks: IOS_SEAM_SEEKS }'), 'held: the seek take');
-  assert.ok(smp.includes("} else if (take.act === 'pull' && !held){"), 'held: an inert pull is a latch');
+  assert.ok(smp.includes("if (take.act !== 'latch' && !held){"), 'held: an inert pull is a latch');
   assert.ok(smp.includes('bNow + errSec + (held ? (this._seekComp || 0) : 0)'), 'held: the refill folded into the aim');
 });
 test('a refused seam start holds the auto-DJ off that record: no re-arm, no commit/uncommit churn until a new record is on air', () => {
