@@ -31,7 +31,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' camelotParse, camelotCompat, tempoFoldRatio, SYNC_MAX_TEMPO, SYNC_VINYL_MAX, keyLockFor, planTransition, glideRates, SEAM_HOME_CENTS_PER_S, seamHomeSecs, seamHomeRate, driftTrim,' +
   ' mixMatchScore, chartSet, nextUp, energyArcBias, stemWindow, vocalClashBias,' +
   ' equalPowerXfade, xfadeCurve, seamOutHold, seamLeadAvail, seamPhaseTrim, seamPhaseErr, seamTake, seamNudge, seamBuffered, seamStreamReady, seamDeferBar, seamEntry, seamLeadFor, SEAM_LEAD, BEATMIX_LEAD,' +
-  ' seamBarBeat, seamBarErr, seamBarMiss, seamBarWrap,' +
+  ' seamBarBeat, seamBarErr, seamBarMiss, seamBarWrap, SEAM_WAKE_S, SEAM_WAKE_MIN, SEAM_WAKE_TOL,' +
   ' SEAM_CUE_S, SEAM_CUE_MIN, SEAM_CUE_TOL, SEAM_CUE_LAT, seamCueTarget, seamCuePoint, seamCueDue, seamCueStep, seamCueHolds, seamCueLearn,' +
   ' SEAM_SCENE, seamSceneCue, pinchDolly, ndcOf,' +
   ' XFADER_CUT_EDGE, XFADER_PARK, FADER_IDLE_S, xfaderGains, xfaderPosFromSeam, xfaderPosFromGains, xfaderArbiter, syncRateFor, faderIdleStop, XFADER_HOME, xfaderHeld, xfaderAutoTo, XFADER_STEP_ASIDE, xfaderCancelMode, deckSlot, seamPitchCarry, XF_DBL_MS, XF_DBL_REACH, xfaderDoubleTap, boothFaderKey,' +
@@ -719,7 +719,7 @@ function mixerRig(o){
   for (const k of ['keyLockFor', 'glideRates', 'seamPitchCarry', 'seamHomeSecs', 'seamHomeRate', 'xfaderCancelMode', 'XFADER_STEP_ASIDE',
     'clockReset', 'makeMediaClock', 'SEAM_CUE_LAT', 'clamp01', 'seamEntry', 'seamLeadFor', 'seamDeferBar', 'xfadeCurve', 'seamOutHold',
     'xfaderPosFromSeam', 'xfaderHeld', 'seamPhaseTrim', 'seamPhaseErr', 'seamNudge', 'MIX_STYLES', 'MIX_STYLE_ORDER', 'styleExitBase']) env[k] = S[k];
-  for (const k of ['seamBarErr', 'seamBarMiss', 'seamBarWrap', 'seamBarBeat', 'seamTake', 'equalPowerXfade', 'IOS_SEAM_SEEK', 'IOS_SEAM_SEEKS']) env[k] = S[k];   // the take (P9)
+  for (const k of ['seamBarErr', 'seamBarMiss', 'seamBarWrap', 'seamBarBeat', 'seamTake', 'equalPowerXfade', 'IOS_SEAM_SEEK', 'IOS_SEAM_SEEKS', 'SEAM_WAKE_S', 'SEAM_WAKE_MIN', 'SEAM_WAKE_TOL']) env[k] = S[k];   // the take and the wake (P9)
   env.clamp = (v, a, b) => v < a ? a : (v > b ? b : v); env.ratesHeld = () => !!o.held;   // (o.held: an iPhone's decks in the graph)
   const M = new Function(...Object.keys(env), 'return ' + src + ';')(...Object.values(env));
   let arms = 0;
@@ -891,6 +891,28 @@ test('every latch lets go of the pull — run()\'s hold of a take out of seeks t
   const m = mixerRig(); m.arm(); m.M.fire(0);
   m.M._aligns = 3; m.M._errs = [0.3, 0.3, 0.3]; m.M.lastBeatCheck = -10; m.at(0.01);
   assert.ok(!m.M._latched, 'the hold leaves a miss to the sampler');
+});
+test('the parked deck is woken on its roll point ahead of the seam, and fire() then writes no placement seek', () => {
+  const rig = () => {
+    const r = mixerRig(); r.arm(); r.B._warmed = true;
+    let t = 0.1; r.seeks = 0;                                       // parked by the warm, half a minute ago
+    Object.defineProperty(r.B.a, 'currentTime', { get: () => t, set(v){ t = v; r.seeks++; }, configurable: true });
+    return r;
+  };
+  const r = rig(), exitAt = 99.9, roll = r.M._rollPoint(r.M.plan, exitAt);
+  r.M._wakeB(r.A, exitAt - 2.5, exitAt); assert.equal(r.seeks, 0, 'not 2.5 s out (it would be suspended again)');
+  r.M._wakeB(r.A, exitAt - 1.0, exitAt); assert.ok(r.seeks === 1 && r.B.a.currentTime === roll, 'woken on its roll point a second out');
+  r.M._wakeB(r.A, exitAt - 0.9, exitAt); assert.equal(r.seeks, 1, 'once per exit');
+  r.M._wakeB(r.A, exitAt + 0.8, exitAt + 1); assert.equal(r.seeks, 1, 'not under 0.3 s (the seek would land on fire\'s doorstep)');
+  r.M.fire(0);
+  assert.ok(r.M.phase === 'running' && r.seeks === 1, 'fire finds it there: no placement seek (a flush and a \'waiting\' on a deck about to play)');
+  // the control: a B 10 ms off its point is placed, as ever
+  const c = rig(); c.M._wakeB(c.A, exitAt - 1.0, exitAt); c.B.a.currentTime = roll - 0.010; c.seeks = 0; c.M.fire(0);
+  assert.ok(c.seeks === 1 && Math.abs(c.B.a.currentTime - roll) < 1e-9, 'a B off its point is placed');
+  // never a hand's record, a rolling deck, or a deck the warm has not parked
+  for (const [why, set] of [['a hand\'s record', q => { q.DECKS.slots[1].owner = 'hand'; }], ['rolling', q => { q.B.a.paused = false; }], ['not warmed', q => { q.B._warmed = false; }], ['a cue', q => { q.M._cue = {}; }]]){
+    const q = rig(); set(q); q.M._wakeB(q.A, exitAt - 1.0, exitAt); assert.equal(q.seeks, 0, why + ': not woken');
+  }
 });
 test('drift trim is proportional, clamped, and signed right', () => {
   assert.ok(S.driftTrim(0.01) > 0, 'behind → speed up');
@@ -5640,7 +5662,7 @@ test('a hand\'s cue is the entry: the planner takes it, the lead-in is what the 
   assert.match(html, /lead: BEATMIX_LEAD, startB: held \? hs\.cue : undefined \}\);/, 'the late re-plan too');
   assert.equal((html.match(/if \(held && plan\.type === 'beatmix'\) plan\.lead = seamLeadAvail\(hd\.a\.buffered, plan\.startB, BEATMIX_LEAD\);/g) || []).length, 2, 'arm and MIX NOW carry the lead');
   assert.match(html, /\(seekOnly && hs\.owner === 'hand' && hs\.cue > 0 \? hs\.cue : 0\);/, '_preload parks a hand\'s record at its cue for a fade');
-  assert.match(html, /: handCue;\s*\} catch \(e\)\{\}/, 'fire() enters a fade at the cue');
+  assert.match(html, /this\._rollPoint\(p, od\.a\.currentTime\) : handCue;[\s\S]{0,400}?nd\.a\.currentTime = rollAt;/, 'fire() enters a fade at the cue');
 });
 test('the platter follows where the finger IS: timestamped samples carry its speed; the head sits on a frame at 1×; a snap ramps from nothing', () => {
   const sr = 48000, N = 128, dtB = N / sr;
@@ -13918,7 +13940,7 @@ test('the cued deck in the player: parked by the warm, rolled silent, skipped by
   const fire = mixer.slice(mixer.indexOf('  fire(now){'), mixer.indexOf('  setVolumes(f){'));
   assert.ok(fire.includes('let cue = this._cueHolds(p, od, nd) ? this._cue : null;'), 'fire asks the cue first');
   assert.ok(fire.includes("if (this._cue && !cue) this._uncue('missed at fire', { park: false });"), 'a cue that does not hold falls back to the placement path');
-  assert.ok(fire.includes('if (!cue) try {\n      nd.a.currentTime = p.type === \'beatmix\''), 'no placement seek for a cue');
+  assert.ok(fire.includes("if (!cue && !(p.type === 'beatmix' && Math.abs(nd.a.currentTime - rollAt) < SEAM_WAKE_TOL)) try {\n      nd.a.currentTime = rollAt;"), 'no placement seek for a cue (nor for a B the wake has parked on its roll point)');
   assert.ok(fire.includes('if (!cue) nd.a.play().catch('), 'no play() for a cue');
   assert.ok(fire.includes('this._firstErr = !cue;'), 'a cue\'s first error is no start latency');
   assert.ok(fire.includes("if (cue){ this._uncue('deferred'); cue = null; }") && fire.includes('this._cueDone = false;'), 'a deferred seam re-cues');
