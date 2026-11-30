@@ -66,7 +66,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' stageGrid, stageSlice, stageRole, stageApplyFeat, stageOffset, STAGE_FIELDS,' +
   ' stageRect, stageBounds, stageOrder, stageLayout, stageMoved, stageResolveRects, stageHandLocal, stagePlan,' +
   ' stageCodeTidy, stageCodeIs, stageNetWall, crowdPack, crowdClamp, stageSpread,' +
-  ' restartTimes, RESTART_KEEP,' +
+  ' restartTimes, RESTART_KEEP, liveRestorePlan, LIVE_MAX_AGE_MS,' +
   ' DMX_FIXTURES, DMX_ROLES, MYSTIC_COLORS, DMX_STROBE_MAX_HZ, dmxProfile, dmxWire, dmxFootprint,' +
   ' dmxModeOf, dmxPatch, dmxUniverseUsed, dmxIntent, dmxStrobeHz, dmxNearestColor,' +
   ' dmxAutoAddress, dmxOverlaps, dmxDialPlan,' +
@@ -7730,6 +7730,84 @@ test('no phantom restarts: a screen, a corner window and a duplicated tab are no
   assert.ok(/_queueSave\(\)\{\s*if \(this\._pending \|\| !this\._keeps\(\)\) return;/.test(act));
 });
 
+/* the booth's snapshot (BOOTH.snapshot, v2) as liveRestorePlan reads it */
+const booth2 = (o) => Object.assign({ v: 2, ts: 1_000_000, open: true, air: 0, phase: 'idle', focus: 1,
+  fader: { x: 0.5, curve: 'power' },
+  decks: [{ key: 'alpha', pos: 8.227, rolling: true, owner: 'air', pitch: 1, synced: false, cue: 0 },
+          { key: 'beta', pos: 12.39, rolling: true, owner: 'hand', pitch: 0.9843, synced: true, cue: 12.1 }],
+  fx: { unit: 'echo', amt: { echo: 0.6 }, mix: { echo: 0.4 }, auto: false, eq: { lo: -40, mid: 0, hi: 0 }, filterX: [0, -0.3], room: 'hall', pingpong: false },
+  loop: null, stage: { on: true, n: 2, pip: false } }, o || {});
+
+test('liveRestorePlan: the whole booth comes back — both decks, SYNC, the handle, the rack, the stage', () => {
+  const P = S.liveRestorePlan, now = 1_000_000 + 5000;
+  const p = P({ booth: booth2(), now });
+  assert.equal(p.air.key, 'alpha'); assert.equal(p.air.pos, 8.227);
+  assert.ok(p.idle && p.idle.key === 'beta' && p.idle.rolling && p.idle.synced && p.idle.pitch === 0.9843 && p.idle.cue === 12.1 && p.idle.pos === 12.39);
+  assert.deepEqual(p.fader, { x: 0.5, curve: 'power' });
+  assert.equal(p.focus, 1);
+  assert.equal(p.fx.unit, 'echo'); assert.equal(p.fx.auto, false); assert.equal(p.fx.eq.lo, -40); assert.deepEqual(p.fx.filterX, [0, -0.3]);
+  assert.deepEqual(p.stage, { n: 2, pip: false });
+  assert.ok(p.open && p.more && !p.light && !p.mirrored);
+  // B on air: mirrored onto A (boot seats the air on A) — decks, handle, focus and filters with it
+  const m = P({ booth: booth2({ air: 1, focus: 0, fader: { x: 0.8, curve: 'cut' },
+    decks: [{ key: 'beta', pos: 3, rolling: true, owner: 'hand', pitch: 1, synced: true, cue: 1 }, { key: 'alpha', pos: 40, rolling: true, owner: 'air' }] }), now });
+  assert.ok(m.mirrored && m.air.key === 'alpha' && m.idle.key === 'beta');
+  assert.ok(Math.abs(m.fader.x - 0.2) < 1e-9 && m.fader.curve === 'cut'); assert.equal(m.focus, 1);
+  assert.deepEqual(m.fx.filterX, [-0.3, 0]);
+  // nothing on air, an old snapshot, the old format: nothing to lay out
+  assert.equal(P({ booth: booth2({ decks: [{}, {}] }), now }), null);
+  assert.equal(P({ booth: booth2(), now: 1_000_000 + S.LIVE_MAX_AGE_MS + 1 }), null, 'six hours on is another evening');
+  assert.equal(P({ booth: { v: 1 }, now }), null);
+});
+
+test('liveRestorePlan: a seam settles to the louder record; an ARMED mixer is no seam — the hand\'s cued record and the air\'s SYNC stay', () => {
+  const P = S.liveRestorePlan, now = 1_000_000;
+  const seam = P({ booth: booth2({ phase: 'running', fader: { x: 0.7, curve: 'power' } }), now });
+  assert.equal(seam.air.key, 'beta', 'the louder record takes the air');
+  assert.ok(seam.idle === null && seam.fader.x === 0, 'the seam is not revived: the handle home, the other let go');
+  assert.equal(P({ booth: booth2({ phase: 'manual', fader: { x: 0.3, curve: 'power' } }), now }).air.key, 'alpha');
+  // armed against the hand's own record, parked at its cue: everything kept
+  const armed = P({ booth: booth2({ phase: 'armed', fader: { x: 0, curve: 'power' },
+    decks: [{ key: 'alpha', pos: 50, rolling: true, owner: 'air', pitch: 1.02, synced: true },
+            { key: 'beta', pos: 12.1, rolling: false, owner: 'hand', pitch: 0.98, synced: true, cue: 12.1 }] }), now });
+  assert.ok(armed.idle && armed.idle.key === 'beta' && armed.idle.cue === 12.1 && armed.idle.synced, 'the hand\'s cued record stays');
+  assert.ok(armed.air.synced && armed.air.pitch === 1.02, 'and the record on air keeps its SYNC');
+  // the mixer's own armed next is the mixer's: it arms again by itself
+  const auto = P({ booth: booth2({ phase: 'armed', decks: [{ key: 'alpha', pos: 50, rolling: true, owner: 'air' }, { key: 'beta', pos: 0, owner: 'free' }] }), now });
+  assert.ok(auto.idle === null && auto.fader.x === 0 && auto.focus === -1);
+});
+
+test('liveRestorePlan: a held loop lays the air inside it; a roll is never brought back; the loop guard brings back the air alone', () => {
+  const P = S.liveRestorePlan, now = 1_000_000;
+  // the playhead ran on muted past the out-point (an old copy): folded back onto the loop it was holding
+  const L = P({ booth: booth2({ loop: { start: 5.82, len: 1.94, beats: 4, roll: false },
+    decks: [{ key: 'alpha', pos: 11.33, rolling: true, owner: 'air' }, {}] }), now });
+  assert.deepEqual(L.loop, { start: 5.82, len: 1.94, beats: 4 });
+  assert.ok(L.air.pos >= 5.82 && L.air.pos < 5.82 + 1.94 && Math.abs(L.air.pos - (5.82 + (11.33 - 5.82) % 1.94)) < 1e-9);
+  assert.equal(P({ booth: booth2({ loop: { start: 5, len: 0.25, beats: 0.5, roll: true } }), now }).loop, null, 'a roll is a gesture');
+  // two restarts inside ten minutes: a page the browser keeps killing gets back the record on air, nothing heavy
+  const g = P({ booth: booth2({ loop: { start: 5.82, len: 1.94, beats: 4 } }), now, restarts: [now - 9 * 60000, now - 1000] });
+  assert.ok(g.light && g.idle === null && g.loop === null && g.stage === null && !g.open && g.fx.unit === '' && g.fader.x === 0);
+  assert.equal(g.fx.eq.lo, -40, 'the EQ is a setting, not a load: it stays');
+  assert.ok(!P({ booth: booth2(), now, restarts: [now - 11 * 60000, now - 1000] }).light, 'one restart in ten minutes is not a loop');
+});
+
+test('the restore\'s guards: the mirror gated like save, the card holds the update gate and owns Space, a stale kept record is let go', () => {
+  const ps = html.slice(html.indexOf('const PERSIST = {'), html.indexOf('const RESUME = {'));
+  assert.ok(/mirror\(\)\{\s*if \(this\.restoring \|\| !this\.ready\) return;/.test(ps), 'no mirror before boot has read the set');
+  assert.ok(/useLive = [^;]*verdict \|\| !\(Number\(s\.ts\) > Number\(live\.ts\)\)/.test(ps), 'after a restart this tab\'s mirror wins; else the newer');
+  // the card up is a booth waiting: the gate holds even a listener's own "after this track"
+  assert.ok(/if \(typeof RESUME !== 'undefined' && RESUME\.card\) return true;/.test(html.slice(html.indexOf('function boothInUse(){'))));
+  assert.equal(S.updateGate({ ready: true, armed: 'afterTrack', trackChanged: true, playing: false, booth: true, now: 0 }), 'wait');
+  // Space on the card is the card's: never PLAY on deck A alone with the card left up
+  const kd = html.slice(html.indexOf('/* keyboard */'), html.indexOf("case ' ': ev.preventDefault(); player.toggle(); break;"));
+  assert.ok(/RESUME\.card && \(ev\.key === ' ' \|\| ev\.key === 'Enter'\)[\s\S]*closest\('#resumeCard'\)\) return;[\s\S]*RESUME\.go\(RESUME\.primary\(\)\)/.test(kd));
+  // an iPhone's kept record is let go once the record on air is not the one it was kept beside
+  const dr = html.slice(html.indexOf('  restore(o){\n    if (!o) return;'), html.indexOf('  _pendingFresh(){'));
+  assert.ok(dr.includes("if (o.air && o.air !== trackKey(player.tracks[player.cur])) return;"));
+  assert.ok(dr.includes("this._pendingIdle = Object.assign({}, o, { air: trackKey(player.tracks[player.cur]) });"));
+});
+
 // ---------------------------------------------------------------- the piano inside the ∞
 /* The @piano block is the trainer's whole brain — theory, the curriculum, the
    lesson state machine, the backing patterns, the clock, the MIDI file writer,
@@ -12496,7 +12574,7 @@ test('the decks in the player: slots by identity, the restore onto the idle deck
   const decks = html.slice(html.indexOf('const DECKS = {'), html.indexOf('window.__mb8Decks'));
   assert.ok(decks.includes('slots: [deckSlot(() => player.tracks), deckSlot(() => player.tracks)],'), 'R9: slots hold records');
   assert.ok(!decks.includes('{ trackIdx: -1, owner:'), 'R9: no index-only slot left');
-  assert.ok(decks.includes("this.load(this.idle(), t, { at: r.cue, by: 'restore' });"), 'R10: the hand\'s record returns to the idle deck');
+  assert.ok(decks.includes("const slot = this.idle();") && decks.includes("this.load(slot, t, { at: r.pos != null ? r.pos : r.cue, by: 'restore' })"), 'R10: the hand\'s record returns to the idle deck (where it stood, else at its cue)');
   assert.ok(!decks.includes('const slot = r.slot === 1 ? 1 : 0;'), 'R10: the saved letter is not where it goes');
   assert.ok(decks.includes('if (!cued) s.cue = 0;'), 'R29: a transport start cues the record at its top');
   // (through deckRate, the one door every deck rate passes: on an iPhone with the decks in the graph it holds 1×)
@@ -12856,10 +12934,10 @@ test('the re-seek wrap never touches a deck whose tape holds the loop — not ev
   assert.equal(legacy.seeks, 1, 'no tape: the re-seek loop still holds it');
   assert.ok(Math.abs(legacy.ct - 8) < 1e-9);
   // and setLoop hands the loop to the deck's own tape, keeping the re-seek only for where there is none
-  const s0 = html.indexOf('  setLoop(beats, roll, landed){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
+  const s0 = html.indexOf('  setLoop(beats, roll, landed, at){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
   assert.ok(s0 > 0 && s1 > s0, 'FX.setLoop is where the test looks');
   const body = html.slice(s0, s1);
-  assert.ok(/const took = taped && LOOPER\.arm\(b\.start, b\.len, roll \? 'roll' : 'loop', slot\)/.test(body), 'armed on the record on air\'s own tape');
+  assert.ok(/const took = taped && (\(!kept \|\| LOOPER\.have\(slot\) >= d\.a\.currentTime - at\) && )?LOOPER\.arm\(b\.start, b\.len, roll \? 'roll' : 'loop', slot\)/.test(body), 'armed on the record on air\'s own tape');
   assert.ok(/if \(!took\) this\._legacyPoll\(\);/.test(body), 'and the re-seek only where the tape cannot take it');
   assert.ok(/const taped = LOOPER\.ok\(slot\) && LOOPER\.open\(\) && !!LOOPER\.tapes\[slot\];/.test(body), 'taped only by this deck\'s own tape');
 });
@@ -13116,7 +13194,7 @@ test('a roll the tape had not yet taken never moves the deck on release — it p
 test('halving, doubling and the loop itself are sized at the record\'s tempo — through FX._resizeTo and FX.setLoop themselves (B)', () => {
   const m0 = html.indexOf('  mediaBpm(d){'), m1 = html.indexOf('\n', m0);
   const r0 = html.indexOf('  _resizeTo(beats){'), r1 = html.indexOf('  /* `byCommit`', r0);
-  const s0 = html.indexOf('  setLoop(beats, roll, landed){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
+  const s0 = html.indexOf('  setLoop(beats, roll, landed, at){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
   assert.ok(m0 > 0 && r0 > 0 && r1 > r0 && s0 > 0 && s1 > s0, 'FX.mediaBpm / _resizeTo / setLoop are where the test looks');
   const sr = 48000;
   for (const r of [0.75, 1, 1.032, 1.25]){
@@ -13140,8 +13218,35 @@ test('halving, doubling and the loop itself are sized at the record\'s tempo —
   }
 });
 
+test('a loop brought back by a restart is cut at its OWN in-point — the tape where it holds that far back, else the re-seek loop', () => {
+  const m0 = html.indexOf('  mediaBpm(d){'), m1 = html.indexOf('\n', m0);
+  const s0 = html.indexOf('  setLoop(beats, roll, landed, at){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
+  const run = have => {
+    const armed = [];
+    let legacy = 0;
+    const deck = { a: { currentTime: 6.4, playbackRate: 1, seeking: false, readyState: 4 } };
+    const LOOPER = { engaged: () => false, ok: () => true, open: () => true, tapes: [{}], have: () => have, cancel(){},
+      arm(start, len){ armed.push([start, len]); return true; } };
+    const fx = Object.assign({ loop: null, _latchGen: 0, bpm: () => 124, grid: () => 0.3, hand(){}, _legacyPoll(){ legacy++; }, _latchLanded(){} },
+      new Function('LOOPER', 'activeDeck', 'player', 'DECKS', 'AE', 'VINYL', 'HAPTICS', 'beatLen', 'loopTempo', 'loopInPoint', 'loopBounds',
+        'return {' + html.slice(m0, m1 + 1) + html.slice(s0, s1) + '};')(
+        LOOPER, () => deck, { playing: true }, { handSlot: () => 1 }, { active: 0 }, { drop(){} }, { pulse(){} },
+        S.beatLen, S.loopTempo, S.loopInPoint, S.loopBounds));
+    fx.setLoop(4, false, true, 5.82);
+    return { loop: fx.loop, armed, legacy };
+  };
+  const fresh = run(0.5);                      // a fresh page's tape holds half a second: not back to 5.82
+  assert.equal(fresh.loop.start, 5.82, 'the saved in-point, not the grid line under the playhead');
+  assert.ok(Math.abs(fresh.loop.len - 4 * 60 / 124) < 1e-9);
+  assert.equal(fresh.armed.length, 0, 'never armed on tape that does not reach the in-point');
+  assert.equal(fresh.legacy, 1, 'the re-seek loop holds it instead');
+  const held = run(3);
+  assert.deepEqual(held.armed.map(a => a[0]), [5.82], 'tape that holds it: armed there');
+  assert.equal(held.legacy, 0);
+});
+
 test('a jump\'s re-latch belongs to the record that jumped: the hand on the other deck does not refuse it, and nothing strands the covering loop (1)', () => {
-  const s0 = html.indexOf('  setLoop(beats, roll, landed){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
+  const s0 = html.indexOf('  setLoop(beats, roll, landed, at){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
   assert.ok(/if \(!landed && typeof DECKS !== 'undefined' && DECKS\.handSlot\(\) !== AE\.active\) return;/.test(html.slice(s0, s1)),
     'only a hand\'s own press is refused by the hand\'s focus');
   const l0 = html.indexOf('  _latchLanded(d, beats, roll){'), l1 = html.indexOf('  _rolling(d)', l0) > 0 ? html.indexOf('\n  },', l0) : -1;
