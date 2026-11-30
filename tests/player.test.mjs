@@ -5593,8 +5593,9 @@ test('the platter follows where the finger IS: timestamped samples carry its spe
   const plain = lagOf(false), timed = lagOf(true);
   assert.ok(plain > 0.008, 'reported places alone: the record runs a lead behind the finger: ' + plain.toFixed(4) + ' s');
   assert.ok(timed < plain - 0.006 && Math.abs(timed) < 0.004, 'with its times the record is carried to where the finger is: ' + timed.toFixed(4) + ' s behind (was ' + plain.toFixed(4) + ')');
-  // A PLANTED FINGER: the carry runs for one period, then the finger's frame moves to the record and the spring stops it where it is —
-  // never a spring-back (the old carry held 20 ms for 50 ms and then played 22 ms of music backwards at every stop)
+  // A PLANTED FINGER: the carry runs for one period, then the record is held where it is — never a spring-back (the old carry held
+  // 20 ms for 50 ms and then played 22 ms of music backwards at every stop) — and the finger's frame moves up to it ONCE, only when
+  // the next sample confirms the stop (moving it every period while the finger was merely quiet ran a steady drag 1.2–2.1× away)
   { const V = mk(); let t = 0; for (let b = 0; b < 60; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; }
     const from0 = V.handFrom; let x = 0, next = t; const samples = [];
     for (let b = 0; b < 60; b++){                                           // a drag at 1× for 160 ms, sampled every 16.7 ms…
@@ -5606,8 +5607,20 @@ test('the platter follows where the finger IS: timestamped samples carry its spe
     for (let b = 0; b < 60; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; minStep = Math.min(minStep, V.pos - prev); prev = V.pos; }
     assert.ok(minStep >= 0, 'the record never plays backwards after the plant: the smallest block step was ' + minStep.toFixed(1) + ' frames');
     assert.ok(V.pos - atPlant < 0.035 * sr && V.pos - atPlant > 0, 'it eases to a stop within a period and a lead of music: ' + ((V.pos - atPlant) / sr * 1000).toFixed(1) + ' ms');
-    assert.ok(V.handFrom > from0 && Math.abs(V.handTo - V.pos) < 1, 'the finger\'s frame moved to the record: its next deltas go on from where the record is');
-    assert.ok(Math.abs(V.hand) < 0.02, 'and the spring is at rest: ' + V.hand.toFixed(3)); }
+    assert.equal(V.handFrom, from0, 'a quiet finger is not a confirmed stop: its frame stays put');
+    const over = V.pendingOver;
+    assert.ok(over > 0 && Math.abs(over - (V.pos - V.handTo)) < 1, 'the overshoot is kept for the next sample to settle: ' + (over / sr * 1000).toFixed(1) + ' ms');
+    assert.ok(Math.abs(V.hand) < 0.02, 'and the spring is at rest: ' + V.hand.toFixed(3));
+    // a pixel back after the rest: the stop is confirmed, the frame moves up to the record by exactly the overshoot, once
+    const xr = 8 * 0.0167 - 0.009;
+    S_.vinylCommand(V, { op: 'handAt', x: xr, ts: t * 1000 + 7.3e6, now: t * 1000 + 7.3e6 }, t);
+    assert.ok(Math.abs(V.handFrom - from0 - over) < 1e-6 && V.pendingOver === 0, 'moved once, by the overshoot');
+    const fromSet = V.handFrom, posSet = V.pos;
+    for (let b = 0; b < 40; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; }
+    S_.vinylCommand(V, { op: 'handAt', x: xr - 0.001, ts: t * 1000 + 7.3e6, now: t * 1000 + 7.3e6 }, t);
+    for (let b = 0; b < 40; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; }
+    assert.equal(V.handFrom, fromSet, 'and a later sample moves nothing');
+    assert.ok(Math.abs((posSet - V.pos) / sr - 0.010) < 0.0015, 'the record went back the finger\'s own 10 ms, from where it stood: ' + ((posSet - V.pos) / sr * 1000).toFixed(2) + ' ms'); }
   // A STEADY DRAG rides the finger, not a staircase: the rate ripple across sixty blocks stays small (the carry saturating at a fixed 20 ms swung it 0.7–1.2× sixty times a second)
   { const V = mk(); let t = 0; for (let b = 0; b < 60; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; }
     let next = t; const t00 = t, rates = [];
@@ -5644,8 +5657,127 @@ test('the platter follows where the finger IS: timestamped samples carry its spe
   { const V = mk(); S_.vinylCommand(V, { op: 'handAt', x: -0.3 }); let t = 0;
     for (let b = 0; b < 30; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; }
     S_.vinylSnap(V); assert.equal(V.rateLast, V.platter.rate); }
-  assert.equal(S.PLATTER.handPeriod, 0.0167); assert.equal(S.PLATTER.handDtMin, 0.004); assert.equal(S.PLATTER.handDtMax, 0.025); assert.equal(S.PLATTER.handSlack, 0.006);
+  assert.equal(S.PLATTER.handPeriod, 0.0167); assert.equal(S.PLATTER.handDtMin, 0.004); assert.equal(S.PLATTER.handDtMax, 0.045); assert.equal(S.PLATTER.handSlack, 0.006);
+  assert.equal(S.PLATTER.handJitMax, 0.012); assert.equal(S.PLATTER.handRest, 0.1); assert.equal(S.PLATTER.handGoOn, 0.5);
   assert.ok(!/handAhead|handStill/.test(html), 'the fixed look-ahead and the 50 ms hold are gone');
+});
+test('the hand stays under the finger at any feed: 30–120 Hz, pairs in a frame, whole pixels, any sample age or audio burst — exact travel, never backwards on a forward drag, a plant settled once', () => {
+  const S_ = S, OFF = 7.3e6;
+  /* THE DEVICE. A finger at place f(t) (seconds of music; the grab at 0), sampled at `hz` — exactly, or on whole pixels (1/dpr) of a
+     jog of radius r CSS px, where an unmoved pixel is no event — dispatched raw or on `frame`s (120 Hz pairs inside 60 Hz frames),
+     `age` ms later (random in [a0, a1], in order), held through main-thread `stalls`, and heard by a worklet rendering 128-frame
+     quanta in bursts of F frames (a 1024-frame buffer is eight quanta back to back, the messages only between bursts). */
+  const rnd = seed => { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = Math.imul(a ^ (a >>> 15), a | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; };
+  const handStream = o => {
+    const F = o.F || 128, sr = F === 441 ? 44100 : 48000, R = rnd(o.seed || 1), hz = o.hz || 60;
+    const V = S_.makeVinyl(sr, 60); V.engaged = true; V.gain = 1; V.written = sr * 40; V.pos = V.written - 3 - 30 * sr;
+    S_.vinylCommand(V, { op: 'feel', lead: 0.007, tau: 0.0035 });
+    const inL = new Float32Array(128), out = new Float32Array(128);
+    let t = 5; for (let b = 0; b < 20; b++){ S_.vinylProcess(V, inL, inL, out, out, 128, t); t += 128 / sr; }
+    S_.vinylCommand(V, { op: 'grab' }, t);
+    const pos0 = V.pos, t0 = t, msgs = [];
+    let last = null, aPrev = null, xAcc = 0, fx0 = null;
+    for (let ts = R() / hz; ts <= o.T; ts += 1 / hz){
+      const ft = o.f(ts); let x, key;
+      if (o.r){
+        const th = ft / S_.VINYL_REV_SEC * 2 * Math.PI + 0.7, d = o.dpr || 1;
+        const qx = Math.round(o.r * Math.cos(th) * d) / d, qy = Math.round(o.r * Math.sin(th) * d) / d, a = Math.atan2(qy, qx);
+        key = qx + ',' + qy; if (key === last) continue;
+        if (aPrev != null) xAcc += S_.platterDelta(a, aPrev) / (2 * Math.PI) * S_.VINYL_REV_SEC;
+        aPrev = a; x = xAcc;
+      } else { key = ft; if (key === last) continue; x = ft; }
+      last = key; if (fx0 == null){ fx0 = ft; if (!o.r) x = 0; } else if (!o.r) x = ft - fx0;
+      let disp = o.frame ? Math.ceil((ts + 1e-9) * o.frame) / o.frame : ts;
+      if (o.age) disp += (o.age[0] + (o.age[1] - o.age[0]) * R()) / 1000;
+      for (const [s0, d] of (o.stalls || [])) if (disp >= s0 && disp < s0 + d) disp = s0 + d;
+      if (msgs.length && disp < msgs[msgs.length - 1].disp) disp = msgs[msgs.length - 1].disp;
+      msgs.push({ ts, x, disp });
+    }
+    const times = [], rec = [], ft = [], rate = [];
+    let k = 0, lastC = -1;
+    for (let j = 0, nQ = Math.ceil((o.T + (o.tail || 0.3)) * sr / 128); j < nQ; j++){
+      const c = Math.floor(j * 128 / F);
+      if (c !== lastC){ lastC = c;
+        while (k < msgs.length && msgs[k].disp + 0.0003 <= c * F / sr){ const m = msgs[k++]; S_.vinylCommand(V, { op: 'handAt', x: m.x, ts: m.ts * 1000 + OFF, now: m.disp * 1000 + OFF }, t); } }
+      S_.vinylProcess(V, inL, inL, out, out, 128, t); t += 128 / sr;
+      times.push(t - t0); rec.push((V.pos - pos0) / sr); ft.push(o.f(Math.min(t - t0, o.T)) - fx0); rate.push(V.platter.rate);
+    }
+    return { times, rec, ft, rate, V };
+  };
+  // a steady drag at v: the record's travel against the finger's (end to end, and the slope), its rate's ripple, and any music played backwards
+  const steady = (o, v, w0, w1) => {
+    const r = handStream(Object.assign({ f: t => v * t, T: w1 + 0.05 }, o));
+    const ix = []; r.times.forEach((t, i) => { if (t >= w0 && t <= w1) ix.push(i); });
+    const i0 = ix[0], i1 = ix[ix.length - 1], n = ix.length;
+    let mx = 0, my = 0; for (const i of ix){ mx += r.ft[i]; my += r.rec[i]; } mx /= n; my /= n;
+    let sxy = 0, sxx = 0; for (const i of ix){ sxy += (r.ft[i] - mx) * (r.rec[i] - my); sxx += (r.ft[i] - mx) ** 2; }
+    const rs = ix.map(i => r.rate[i] / v), mean = rs.reduce((a, b) => a + b, 0) / n;
+    let back = 0; for (let j = 1; j < n; j++){ const d = (r.rec[ix[j]] - r.rec[ix[j - 1]]) * Math.sign(v); if (d < 0) back -= d; }
+    return { ratio: (r.rec[i1] - r.rec[i0]) / (r.ft[i1] - r.ft[i0]), slope: sxy / sxx, sd: Math.sqrt(rs.reduce((a, b) => a + (b - mean) ** 2, 0) / n), back };
+  };
+  const tag = (o, v) => JSON.stringify(Object.assign({ v }, o, { f: undefined }));
+  // (a) EXACT STREAMS: 60 Hz, 120 Hz and 120 Hz pairs in 60 Hz frames × 128/441/512/1024-frame bursts × 0.3/1/2× both ways × age 0–12 ms (shipped: up to 2.4×)
+  let worstR = 0, worstSd = 0;
+  const ages = [[0, 0], [4, 4], [12, 12], [0, 12]];
+  for (const feed of [{ hz: 60 }, { hz: 120 }, { hz: 120, frame: 60 }]) for (const F of [128, 441, 512, 1024]) for (const av of [0.3, 1, 2]) ages.forEach((age, i) => {
+    const v = i & 1 ? -av : av, o = Object.assign({ F, age, seed: 3 + i }, feed), s = steady(o, v, 0.4, 1.6);
+    worstR = Math.max(worstR, Math.abs(s.ratio - 1)); worstSd = Math.max(worstSd, s.sd);
+    assert.ok(Math.abs(s.ratio - 1) < 0.03 && s.sd <= 0.15 && s.back === 0, tag(o, v) + ': travel ' + s.ratio.toFixed(3) + '× · ripple ' + s.sd.toFixed(3) + ' · backwards ' + (s.back * 1000).toFixed(2) + ' ms');
+  });
+  // …and the slow feeds: 30 Hz (iOS Low Power Mode, a booth drawn at 30 fps), 60 Hz pairs in 30 Hz frames, 40 and 45 Hz — a 30 Hz feed
+  // read as a finger stopping every period stopped and lunged (0.01–2×); 40/45 Hz against 1024-frame bursts alias (a sample now and
+  // then waits two bursts) and ripple a little more, never more travel; and a 60 Hz feed whose main thread keeps missing frames
+  const gappy = []; for (let s0 = 0.05, g = rnd(9); s0 < 2; s0 += 0.07 + 0.06 * g()) gappy.push([s0, 0.010 + 0.018 * g()]);
+  for (const feed of [{ hz: 30 }, { hz: 60, frame: 30 }, { hz: 40 }, { hz: 45 }, { hz: 60, frame: 60, stalls: gappy }]) for (const F of [128, 512, 1024]) [[1, [0, 12]], [-2, [8, 8]]].forEach(([v, age]) => {
+    const o = Object.assign({ F, age, seed: 5 }, feed), s = steady(o, v, 0.4, 1.6), sdMax = feed.stalls ? 0.25 : feed.hz >= 40 && F === 1024 ? 0.25 : 0.15;
+    worstR = Math.max(worstR, Math.abs(s.ratio - 1));
+    assert.ok(Math.abs(s.ratio - 1) < 0.03 && s.sd <= sdMax && s.back === 0, tag(o, v) + ': travel ' + s.ratio.toFixed(3) + '× · ripple ' + s.sd.toFixed(3) + ' · backwards ' + (s.back * 1000).toFixed(2) + ' ms');
+  });
+  // PIXEL STEPS: whole pixels of a 32 px phone jog, a 3× phone's thirds, a 110 px desktop jog; slow cueing drags to 0.05×. A slow drag over
+  // pixels is a step, a quiet spell, a step: read as stops it ran away 1.2–2.1× and played 30–118 ms a second backwards. Travel is the
+  // slope of the record against the finger (a staircase's ends are a pixel apart); nothing plays backwards
+  let worstPx = 0;
+  for (const dev of [{ r: 32, dpr: 1 }, { r: 36, dpr: 3 }, { r: 110, dpr: 1 }]) for (const feed of [{ hz: 60, frame: 60 }, { hz: 120, frame: 60 }, { hz: 30 }]) [0.05, 0.1, 0.3, 1, -2].forEach((v, i) => {
+    const o = Object.assign({ F: i & 1 ? 1024 : 128, age: [0, 4], seed: 7 }, dev, feed), s = steady(o, v, 0.4, Math.abs(v) < 0.2 ? 6 : 2);
+    worstPx = Math.max(worstPx, s.slope - 1);   // (a run away reads above 1; a slow staircase's slope wanders a little either way)
+    assert.ok(s.slope < 1.035 && s.slope > (Math.abs(v) < 0.2 ? 0.94 : 0.965) && s.back === 0, tag(o, v) + ': travel ' + s.slope.toFixed(3) + '× · backwards ' + (s.back * 1000).toFixed(2) + ' ms');
+  });
+  // (b) PLANT, REST, THEN: on again, a pixel on, a pixel back, back at speed — nothing plays backwards while the record is held,
+  // a pixel on plays nothing backwards, and a pixel or a stroke back goes back the finger's own way from where the record stood
+  // (the spring's own give, ~1 ms, aside); a still finger's repeated place is no news (o.still)
+  for (const feed of [{ hz: 60, frame: 60 }, { hz: 30 }, { hz: 120, frame: 60 }]) for (const v of [1, -2]) for (const rest of [0.15, 0.4]) for (const kind of ['on', 'px+', 'px-', 'rev']){
+    const T1 = 0.6, T2 = T1 + rest, sg = Math.sign(v), px = 0.009 * sg, Tend = T2 + (kind === 'on' || kind === 'rev' ? 0.2 : 0.01);
+    const f = t => (t = Math.min(t, Tend), t < T1 ? v * t : t < T2 ? v * T1 : kind === 'on' ? v * T1 + v * (t - T2) : kind === 'px+' ? v * T1 + px : kind === 'px-' ? v * T1 - px : v * T1 - v * (t - T2));
+    for (const F of [128, 1024]){
+      const r = handStream(Object.assign({ F, seed: 2, age: [0, 6], f, T: Tend + 0.3 }, feed)), at = tt => r.times.findIndex(x => x >= tt), jh = at(T2), Rh = r.rec[jh];
+      let held = 0; for (let j = at(T1 + 0.02); j <= jh; j++){ const d = (r.rec[j] - r.rec[j - 1]) * sg; if (d < 0) held -= d; }
+      assert.equal(held, 0, tag(feed, v) + ' ' + kind + ': nothing backwards while held');
+      if (kind === 'px+'){ let b = 0; for (let j = jh + 1; j < r.rec.length; j++){ const d = (r.rec[j] - r.rec[j - 1]) * sg; if (d < 0) b -= d; } assert.equal(b, 0, tag(feed, v) + ' a pixel on'); }
+      if (kind === 'px-' || kind === 'rev'){
+        const jm = kind === 'rev' ? at(T2 + 0.12) : r.rec.length - 1, beyond = ((Rh - r.rec[jm]) - (f(T1) - f(r.times[jm]))) * sg;
+        assert.ok(beyond < 0.0015, tag(feed, v) + ' ' + kind + ' after ' + rest + ' s: ' + (beyond * 1000).toFixed(2) + ' ms beyond the finger\'s own way back');
+      }
+    }
+  }
+  // (c) THE PLANT'S OVERSHOOT, per feed (the music the record ran on past a finger planted mid-stroke) — and a 40 ms main-thread
+  // stall just before the plant (no worse than shipped: 50 ms at 1×, 99 ms at 2×; at 30 Hz a period more)
+  const overOf = o => { const r = handStream(o), n = r.rec.length - 1; return (r.rec[n] - r.ft[n]) * 1000; };
+  for (const [feed, b1] of [[{ hz: 60 }, 40], [{ hz: 120, frame: 60 }, 42], [{ hz: 30 }, 40], [{ hz: 60, frame: 30 }, 70]]) for (const v of [1, 2]) for (const age of [[0, 0], [8, 8], [0, 12]]){
+    const w = overOf(Object.assign({ F: 128, age, seed: 3, f: t => v * Math.min(t, 0.6037), T: 1.1 }, feed));
+    assert.ok(w > 0 && w <= b1 * v, tag(feed, v) + ' age ' + age + ': a plant overshoots ' + w.toFixed(1) + ' ms');
+  }
+  for (const [feed, b1] of [[{ hz: 60 }, 50], [{ hz: 30 }, 62]]) for (const v of [1, 2]){
+    let w = 0; for (let D = 0; D <= 0.08; D += 0.008) w = Math.max(w, overOf(Object.assign({ F: 128, seed: 1, f: t => v * Math.min(t, 0.6 + D), T: 1.2, stalls: [[0.6, 0.04]] }, feed)));
+    assert.ok(w <= b1 * v * 0.99 + 0.5, tag(feed, v) + ': a 40 ms stall then a plant overshoots ' + w.toFixed(1) + ' ms');
+  }
+  assert.ok(worstR < 0.01 && worstPx < 0.035, 'worst travel error: exact ' + worstR.toFixed(4) + ', pixels ' + worstPx.toFixed(4) + ' · worst ripple ' + worstSd.toFixed(3));
+  // the new books start in makeVinyl (the worklet stringifies it: the suite and the audio thread run the same arithmetic), and a grab clears them
+  const Z = S_.makeVinyl(48000, 1);
+  assert.deepEqual([Z.handArr, Z.handGap, Z.handLat, Z.handJit, Z.handDir, Z.pendingOver, Z.handStep], [-1, 0, -1, 0, 0, 0, 0]);
+  Object.assign(Z, { handArr: 3, handGap: 0.02, handLat: 0.004, handJit: 0.003, handDir: 1, pendingOver: 900, handStep: 0.02 });
+  S_.vinylCommand(Z, { op: 'grab' });
+  assert.deepEqual([Z.handArr, Z.handGap, Z.handLat, Z.handJit, Z.handDir, Z.pendingOver, Z.handStep], [-1, 0, -1, 0, 0, 0, 0]);
+  assert.ok(S_.vinylWorkletSource().includes('S.pendingOver') && S_.vinylWorkletSource().includes('handStep: 0'), 'the worklet ships the same hand');
 });
 test('xfadeCurve: monotonic, norm-scaled, correct endpoints per side', () => {
   const out = S.xfadeCurve(0.8, 'out', 32), inc = S.xfadeCurve(0.5, 'in', 32);
