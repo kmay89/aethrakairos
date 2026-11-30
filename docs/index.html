@@ -23016,12 +23016,17 @@ function seamBassAt(f, h){
   const lo = lin(a[0]) * (1 - s) + lin(b[0]) * s, li = lin(a[1]) * (1 - s) + lin(b[1]) * s;
   return [20 * Math.log10(lo), 20 * Math.log10(li)];
 }
-// the points the shelves ramp through (linear in dB between them): six before the window, five across it, six after
+// the points the shelves ramp through (linear in dB between them): six before the window, five across it, six after —
+// one of them on the cap's corner where it falls outside the window (A's lift reaches +3 dB a hair before the middle,
+// B's leaves it a hair after): a ramp cut across that kink sat up to 0.3 dB off the law past a hand-over that ended early
 function seamBassPlan(h){
   const pts = [], at = f => { const v = seamBassAt(f, h); pts.push({ f, out: v[0], in: v[1] }); };
-  for (let i = 0; i < 6; i++) at(h.f0 * i / 6);
+  const kA = Math.acos(Math.pow(10, -BEATMIX_BASS_LIFT / 20)) * 2 / Math.PI, kB = 1 - kA;
+  if (h.f0 > kA + 1e-6){ for (let i = 0; i < 5; i++) at(kA * i / 5); at(kA); }
+  else for (let i = 0; i < 6; i++) at(h.f0 * i / 6);
   for (let i = 0; i <= 4; i++) at(h.f0 + (h.f1 - h.f0) * i / 4);
-  for (let i = 1; i <= 6; i++) at(h.f1 + (1 - h.f1) * i / 6);
+  if (h.f1 < kB - 1e-6){ at(kB); for (let i = 1; i <= 5; i++) at(kB + (1 - kB) * i / 5); }
+  else for (let i = 1; i <= 6; i++) at(h.f1 + (1 - h.f1) * i / 6);
   return pts;
 }
 // a hand's blend: who owns the low end at seam position f, given who did — the side of centre, with hysteresis

@@ -5571,24 +5571,28 @@ test('the bass swap keeps the low end: the owner\'s lows at their solo level, po
   assert.ok(Math.abs(S.seamBassDb(0.9, 0.43, 'out')[0] + 20 * Math.log10(0.9)) < 1e-12, 'the owner makes up exactly what its fader took');
   assert.deepEqual(S.seamBassDb(0.6, 0.8, 'in')[0], -14);
   // at 8 and 16 beats, three tempo pairs: sampled finely through the shipped plan
-  let worstP = 0, worstA = 0, worstSolo = 0;
-  for (const [bpmA, bpmB] of [[124, 126], [128, 128], [120, 128]]) for (const beats of [8, 16]){
+  let worstP = 0, worstA = 0, worstSolo = 0, worstLaw = 0;
+  // (on time, and a seam fired late or early: the hand-over then ends before or starts after the middle)
+  for (const [bpmA, bpmB] of [[124, 126], [128, 128], [120, 128]]) for (const beats of [8, 16]) for (const tA of [100, 100.15, 99.85]){
     const plan = bassPlanFor(bpmA, bpmB, beats), dur = plan.seconds;
-    const h = S.seamBassHand(plan, { tA: 100, rA: 1, dur }), pts = S.seamBassPlan(h);
+    const h = S.seamBassHand(plan, { tA, rA: 1, dur }), pts = S.seamBassPlan(h);
     assert.equal(pts.length, 17, 'seventeen points: linear ramps, never a value curve');
+    assert.ok(pts.every((q, i) => i === 0 || q.f > pts[i - 1].f), 'in time order');
     assert.ok(pts.every(q => q.out <= 3 + 1e-9 && q.in <= 3 + 1e-9 && q.out >= -14 - 1e-9 && q.in >= -14 - 1e-9), 'inside [duck, lift]');
     assert.ok(Math.abs(pts[0].out) < 1e-9 && pts[0].in === -14 && Math.abs(pts[16].in) < 1e-9 && pts[16].out === -14, 'it starts and ends where a lone record is');
     for (let i = 0; i <= 4000; i++){
       const f = i / 4000, gA = Math.cos(f * Math.PI / 2), gB = Math.sin(f * Math.PI / 2);
       const la = gA * 10 ** (bassLawAt(pts, f, 'out') / 20), lb = gB * 10 ** (bassLawAt(pts, f, 'in') / 20);
       if (f < h.f0 || f > h.f1){
+        const law = S.seamBassAt(f, h);
+        worstLaw = Math.max(worstLaw, Math.abs(bassLawAt(pts, f, 'out') - law[0]), Math.abs(bassLawAt(pts, f, 'in') - law[1]));
         const pw = 10 * Math.log10(la * la + lb * lb);
         worstP = Math.max(worstP, Math.abs(pw));
         assert.ok(Math.abs(pw) <= 1, `${bpmA}→${bpmB}/${beats}: power ${pw.toFixed(2)} dB at f ${f}`);
         // the owner's own lows sit at its solo level (the old swap left them 5-7 dB down at the middle)
         const solo = 20 * Math.log10(f < h.f0 ? la : lb);
         if (f > 0.02 && f < 0.98) worstSolo = Math.max(worstSolo, Math.abs(solo));
-        assert.ok(Math.abs(solo) <= 0.5, `${bpmA}→${bpmB}/${beats}: the owner ${solo.toFixed(2)} dB from solo at f ${f}`);
+        assert.ok(Math.abs(solo) <= (tA === 100 ? 0.5 : 1), `${bpmA}→${bpmB}/${beats}: the owner ${solo.toFixed(2)} dB from solo at f ${f}`);   // (off the middle the +3 dB cap leaves it a little under)
       } else {
         const amp = 20 * Math.log10(la + lb);
         worstA = Math.max(worstA, Math.abs(amp));
@@ -5596,7 +5600,8 @@ test('the bass swap keeps the low end: the owner\'s lows at their solo level, po
       }
     }
   }
-  assert.ok(worstP < 1 && worstA < 1.5 && worstSolo < 0.5, `worst: power ${worstP.toFixed(2)} dB, amplitude ${worstA.toFixed(2)} dB, owner ${worstSolo.toFixed(2)} dB`);
+  assert.ok(worstP < 1 && worstA < 1.5 && worstSolo < 1, `worst: power ${worstP.toFixed(2)} dB, amplitude ${worstA.toFixed(2)} dB, owner ${worstSolo.toFixed(2)} dB`);
+  assert.ok(worstLaw < 0.05, `the ramps follow the law outside the window, the cap's corner included: ${worstLaw.toFixed(3)} dB (cut across, up to 0.29)`);
   // the old swap, for the record: the owner rode its fader down — 3 dB under solo at the middle
   assert.ok(20 * Math.log10(Math.cos(Math.PI / 4)) < -3 + 0.02);
 });
