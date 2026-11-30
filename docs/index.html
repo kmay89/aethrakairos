@@ -10569,9 +10569,8 @@ const FILTER_OPEN = 22000, FILTER_FLOOR = 300;
 // dB across the seam so two basslines never stack into mud (beatmix already
 // swaps bass live; this brings the same discipline to the FILTERED fade)
 const FADE_BASS_CUT = -22;
-// the same rule for a BEATMIX: the deck that doesn't own the low end sits this
-// far down until the swap hands it over at the seam's midpoint
-const BEATMIX_BASS_DUCK = -14;
+// (the same rule for a BEATMIX — BEATMIX_BASS_DUCK and the hand-over — is the
+// seam's own arithmetic: @mix, seamBassHand)
 
 const AE = {
   ctx: null, bus: null, busGate: null, master: null, analyser: null,
@@ -16492,7 +16491,7 @@ function mixTechnique(st){
   if (!st || st.phase !== 'running') return '';
   const pct = st.pct == null ? 0 : st.pct;
   if (st.planType === 'beatmix'){
-    return pct < 45 ? 'beat-locked' : pct < 60 ? 'beat-locked · bass swap' : 'beat-locked · B leads';
+    return pct < 47 ? 'beat-locked' : pct < 60 ? 'beat-locked · bass swap' : 'beat-locked · B leads';   // (the swap's quarter beat ends on the bar line nearest the middle: seamBassHand)
   }
   if (st.planType === 'gapless') return 'seamless';
   if (st.planType === 'fade'){
@@ -22943,6 +22942,94 @@ function seamCueLearn(prev, measured){
   if (!isFinite(measured) || measured <= 0) return p;
   return Math.max(0.05, Math.min(0.8, p * 0.7 + measured * 0.3));
 }
+/* THE LOW END THROUGH A BEATMIX. One bassline at a time is the rule, and the
+   swap used to keep it by ducking the incoming record's lows until the
+   midpoint and the outgoing's after it — while the equal-power law took both
+   faders 3 dB down there. The owner's lows rode its fader down with it: the
+   40-150 Hz band sat 5-7 dB under either record alone at the middle of every
+   blend, a hole in the floor at exactly the moment a mix should be fullest.
+   (The full-band law is right: the +3 dB bump it was suspected of is not
+   there, and it stays.)
+   So the low band gets a complementary law of its own:
+     · the OWNER's shelf lifts by what its fader took away — min(+3 dB,
+       −20·log10 g) — so its lows stay at their solo level; the cap keeps a
+       deck near silence from being boosted into a bass-only ghost;
+     · the other deck sits at BEATMIX_BASS_DUCK;
+     · ownership passes on A's bar line nearest the middle of the blend (the
+       nearest beat when the middle is not near one: 4 or 12 beats, a 1.25×
+       listener), placed from where A really is at the seam's origin and the
+       rate it really holds through the blend — the record on air holds its
+       rate (glideRates' rateA is 1 at every f, times the carried pitch and the
+       listener's speed): a model of a pitch-carry glide it never makes handed
+       the bass over after the downbeat of a SYNCed record. Not at f = ½: the
+       blend is the mean of the two beat lengths, so ½ misses A's downbeat
+       whenever the tempos differ (62 ms early at 120 → 128 over 8 beats);
+     · the hand-over is short (a quarter of A's beat) and ENDS SEAM_BASS_GUARD
+       before the bar line's transient, with the two shelves complementary in
+       AMPLITUDE inside it: beat-locked kicks add in amplitude, so an
+       equal-power pair centred on the downbeat accented it by about 3 dB.
+   The law is scheduled as linear ramps through seamBassPlan's points, never a
+   value curve: a shelf write that lands inside a curve throws, and the catch
+   left a deck stuck ducked or lifted. */
+const BEATMIX_BASS_DUCK = -14;          // dB: the deck that does not own the low end
+const BEATMIX_BASS_LIFT = 3;            // dB: the most the owner's shelf makes up for its fader
+const SEAM_BASS_HAND_BEATS = 0.25;      // the hand-over's length, in A's beats
+const SEAM_BASS_GUARD = 0.008;          // s: it ends this far before the bar line
+const SEAM_BASS_HYST = 0.04;            // a hand's blend: how far past the centre the bass changes sides
+// [out, in] shelf dB for fader gains gOut, gIn, with the low end owned by `own` ('out' | 'in')
+function seamBassDb(gOut, gIn, own){
+  const lift = g => Math.max(BEATMIX_BASS_DUCK, Math.min(BEATMIX_BASS_LIFT, g > 0 ? -20 * Math.log10(g) : BEATMIX_BASS_LIFT));
+  return own === 'in' ? [BEATMIX_BASS_DUCK, lift(gIn)] : [lift(gOut), BEATMIX_BASS_DUCK];
+}
+/* WHERE THE BASS CHANGES HANDS, as seam positions: { f0, f1 } the window,
+   fBar the bar line (or beat) it ends before, bar whether it is a bar line.
+   o.tA: A's media time at the seam's origin; o.rA: the rate A holds through
+   the blend (media seconds per audio second); o.dur: the blend's length on
+   the audio clock. Without a usable read the hand-over ends at the middle. */
+function seamBassHand(plan, o){
+  const p = plan || {}, s = o || {};
+  const dur = s.dur > 0 ? s.dur : (p.seconds > 0 ? p.seconds : 4);
+  const rA = s.rA > 0 && isFinite(s.rA) ? s.rA : 1;
+  const spb = p.bpmA > 0 ? 60 / p.bpmA : 0.5;
+  let fBar = 0.5, bar = false;
+  if (isFinite(s.tA) && isFinite(p.startA)){
+    const mid = s.tA + 0.5 * dur * rA, k = (mid - p.startA) / spb;
+    const nb = Math.round(k / 4) * 4;
+    const beat = Math.abs(nb - k) <= 0.5 ? nb : Math.round(k);
+    bar = beat === nb;
+    fBar = (p.startA + beat * spb - s.tA) / (dur * rA);
+  }
+  fBar = Math.max(0.25, Math.min(0.75, fBar));
+  const f1 = fBar - SEAM_BASS_GUARD / dur, f0 = f1 - SEAM_BASS_HAND_BEATS * spb / rA / dur;
+  return { f0, f1, fBar, bar };
+}
+// the incoming record's share of the low end at seam position f: a raised cosine across the window
+function seamBassShare(f, h){
+  if (!h || !(f > h.f0)) return 0;
+  if (f >= h.f1) return 1;
+  return (1 - Math.cos(Math.PI * (f - h.f0) / (h.f1 - h.f0))) / 2;
+}
+// [out, in] shelf dB at seam position f of an auto blend (faders on the equal-power law)
+function seamBassAt(f, h){
+  const x = clamp01(f), gO = Math.cos(x * Math.PI / 2), gI = Math.sin(x * Math.PI / 2), s = seamBassShare(x, h);
+  const a = seamBassDb(gO, gI, 'out'), b = seamBassDb(gO, gI, 'in'), lin = db => Math.pow(10, db / 20);
+  const lo = lin(a[0]) * (1 - s) + lin(b[0]) * s, li = lin(a[1]) * (1 - s) + lin(b[1]) * s;
+  return [20 * Math.log10(lo), 20 * Math.log10(li)];
+}
+// the points the shelves ramp through (linear in dB between them): six before the window, five across it, six after
+function seamBassPlan(h){
+  const pts = [], at = f => { const v = seamBassAt(f, h); pts.push({ f, out: v[0], in: v[1] }); };
+  for (let i = 0; i < 6; i++) at(h.f0 * i / 6);
+  for (let i = 0; i <= 4; i++) at(h.f0 + (h.f1 - h.f0) * i / 4);
+  for (let i = 1; i <= 6; i++) at(h.f1 + (1 - h.f1) * i / 6);
+  return pts;
+}
+// a hand's blend: who owns the low end at seam position f, given who did — the side of centre, with hysteresis
+function seamBassOwner(f, prev){
+  if (prev === 'in') return f < 0.5 - SEAM_BASS_HYST ? 'out' : 'in';
+  if (prev === 'out') return f > 0.5 + SEAM_BASS_HYST ? 'in' : 'out';
+  return f < 0.5 ? 'out' : 'in';
+}
 /* THE ROOM CHANGES HANDS WITH THE MUSIC. A seam is the one moment a set
    has that is bigger than a bar line — a new track, a new key, a new
    tempo — and the visual director used to sleep through it, changing rooms
@@ -22950,9 +23037,10 @@ function seamCueLearn(prev, measured){
    seam CUES the room: the change is scheduled on the audio clock at the
    instant the music itself changes hands.
 
-     beatmix   the midpoint — the bass swap, when the one-bass rule hands the
-               low end over; the visual crossfade is sized to that swap
-               (two beats), so the picture and the bass move together
+     beatmix   the bass swap — the bar line the one-bass rule hands the low
+               end over on (seamBassHand: `hand`, when the seam has placed
+               one; else the midpoint); the picture keeps its own two beats
+               from there, so it and the bass move together
      fade      where the incoming becomes the louder of the two
      gapless   the butt join, and quietly — same album, same room, a
                dissolve rather than a shatter; and not at all if the room
@@ -22970,7 +23058,7 @@ function seamSceneCue(o){
   if (p.type === 'beatmix'){
     const spb = p.bpmB > 0 ? 60 / p.bpmB : (p.bpmA > 0 ? 60 / p.bpmA : 0.5);
     out.fire = true; out.big = true;
-    out.delay = sec * 0.5;
+    out.delay = sec * (o.hand && isFinite(o.hand.fBar) ? clamp01(o.hand.fBar) : 0.5);
     out.dur = Math.max(SEAM_SCENE.durMin, Math.min(SEAM_SCENE.durMax, SEAM_SCENE.swapBeats * spb));
   } else if (p.type === 'fade'){
     out.fire = true; out.big = true;
@@ -26432,6 +26520,7 @@ const MIXER = {
     // artist sequenced those two to touch.
     const lead = (AE.graphLive && AE.ctx) ? seamLeadFor(p) : 0;
     const seamT0 = (AE.ctx ? AE.ctx.currentTime : 0) + lead;
+    const tA0 = od.a.currentTime;     // A where the clock was read: the bass swap's bar line is placed from it (seamBassHand)
     this.startedAt = now + lead;
     this.audioT0 = null; this._shelfScheduled = false;
     this.lastF = 0; this.trim = 0; this.trimI = 0; this.lastBeatCheck = now;
@@ -26559,6 +26648,7 @@ const MIXER = {
     // Schedule the whole loudness crossfade NOW, sample-accurate on the audio
     // clock, so a slow animation frame can never step or zipper it. The rAF
     // run() no longer touches gain — it only reads f for the HUD and trims tempo.
+    this._bassHand = null; this._bassOwn = 'out';      // (the bass swap's placement and a hand's owner: below, and yield)
     if (AE.graphLive && od.gain && nd.gain){
       const t0 = seamT0, dur = Math.max(0.02, this.overlap);
       const N = Math.max(24, Math.min(256, Math.round(dur * 24)));   // ~24 pts/sec
@@ -26596,21 +26686,26 @@ const MIXER = {
       // THE BASS SWAP, scheduled. One bassline at a time is the rule; this
       // used to be written per-frame from the animation clock, so a dropped
       // frame stepped the low end audibly — the thump you could hear the GPU
-      // cause. Sample-accurate ramps hand the low end over across ~two beats
-      // at the midpoint no matter what the renderer is doing.
+      // cause. Sample-accurate ramps carry the low band's own law (seamBassAt:
+      // the owner's lows at their solo level, the other deck ducked) and hand
+      // it over in a quarter beat that ends just before A's bar line nearest
+      // the middle — placed from A's read at the clock's (tA0) and the rate A
+      // was given above, which it holds for the whole blend (_applyRates).
+      // Linear ramps only: no shelf ever carries a value curve, so no later
+      // write (a cancel, a hand, the fade's) can land inside one and throw.
       if (p.type === 'beatmix' && od.shelf && nd.shelf){
         try {
-          const swap = Math.max(0.05, (2 / Math.max(4, p.beats || 16)) * dur);
-          const mid = t0 + dur * 0.5;
-          const s0 = Math.max(t0, mid - swap / 2), s1 = mid + swap / 2;
+          const rA = this._lastRateA > 0 ? this._lastRateA : 1;
+          const h = this._bassHand = seamBassHand(p, { tA: tA0 + lead * rA, rA, dur });
+          const pts = seamBassPlan(h);
           od.shelf.gain.cancelScheduledValues(t0);
-          od.shelf.gain.setValueAtTime(0, t0);
-          od.shelf.gain.setValueAtTime(0, s0);
-          od.shelf.gain.linearRampToValueAtTime(BEATMIX_BASS_DUCK, s1);
           nd.shelf.gain.cancelScheduledValues(t0);
-          nd.shelf.gain.setValueAtTime(BEATMIX_BASS_DUCK, t0);       // B ducked in
-          nd.shelf.gain.setValueAtTime(BEATMIX_BASS_DUCK, s0);
-          nd.shelf.gain.linearRampToValueAtTime(0, s1);
+          od.shelf.gain.setValueAtTime(pts[0].out, t0);
+          nd.shelf.gain.setValueAtTime(pts[0].in, t0);                // B ducked in
+          for (let i = 1; i < pts.length; i++){
+            od.shelf.gain.linearRampToValueAtTime(pts[i].out, t0 + pts[i].f * dur);
+            nd.shelf.gain.linearRampToValueAtTime(pts[i].in, t0 + pts[i].f * dur);
+          }
           this._shelfScheduled = true;
         } catch (e){ this._shelfScheduled = false; }
       }
@@ -26620,7 +26715,7 @@ const MIXER = {
     this.phase = 'running';
     syncMixHud();
     // and the ROOM is cued to change hands with the music (see seamSceneCue)
-    if (typeof SEGUE !== 'undefined') SEGUE.cueSeam(p, this.overlap, seamT0);
+    if (typeof SEGUE !== 'undefined') SEGUE.cueSeam(p, this.overlap, seamT0, this._bassHand);
     // …and the LIGHT crosses with the blend rather than eight beats after the commit
     if (typeof COLOR !== 'undefined') COLOR.seam(B, p, this.overlap);
   },
@@ -26699,15 +26794,24 @@ const MIXER = {
         this._applyRates(f);
       }
       // the bass swap normally rides sample-accurate ramps scheduled at
-      // fire(); this per-frame path is only the fallback for when that
-      // scheduling was unavailable or threw
+      // fire(); this per-frame path is the fallback for when that scheduling
+      // was unavailable or threw, and the law under a hand (yield held the
+      // shelves where they stood). A hand's blend is compensated from what the
+      // FADER nodes actually give — the handle's own curve ('cut' is not the
+      // seam's cosine: it holds full at the ends and runs steeper between) —
+      // not cos/sin of f, and the low end belongs
+      // to the side of centre the handle is on, with SEAM_BASS_HYST either
+      // way, so a hand resting on the middle never flips it back and forth.
+      // Every write goes through the arbiter on a short exponential: never a step.
       if (AE.graphLive && od.shelf && nd.shelf && !this._shelfScheduled){
-        const swapBeats = 2 / Math.max(4, p.beats || 16);
-        const k = clamp01((f - 0.5) / swapBeats + 0.5);
-        // under a hand the shelves were held mid-ramp (yield): they move on
-        // through the arbiter, on a short exponential, never a step
-        if (manual){ DECKS.gainWrite(od.shelf.gain, BEATMIX_BASS_DUCK * k, 0.02); DECKS.gainWrite(nd.shelf.gain, BEATMIX_BASS_DUCK * (1 - k), 0.02); }
-        else { od.shelf.gain.value = BEATMIX_BASS_DUCK * k; nd.shelf.gain.value = BEATMIX_BASS_DUCK * (1 - k); }
+        let db;
+        if (manual){
+          const g = xfaderGains(DECKS.fader.x, DECKS.fader.curve);
+          this._bassOwn = seamBassOwner(f, this._bassOwn);
+          db = seamBassDb(g[outSlot], g[1 - outSlot], this._bassOwn);
+        } else db = seamBassAt(f, this._bassHand || seamBassHand(p, null));
+        DECKS.gainWrite(od.shelf.gain, db[0], 0.02);
+        DECKS.gainWrite(nd.shelf.gain, db[1], 0.02);
       }
       // the phase lock: both decks feed regression-filtered media clocks
       // every frame (raw currentTime is quantized and jittery), and once a
@@ -26801,6 +26905,8 @@ const MIXER = {
     if (od.shelf) DECKS.gainWrite(od.shelf.gain, null);
     if (nd.shelf) DECKS.gainWrite(nd.shelf.gain, null);
     this._shelfScheduled = false;
+    // the hand's law takes the low end from whoever the scheduled one gave it to (run)
+    this._bassOwn = seamBassShare(f, this._bassHand || seamBassHand(this.plan, null)) >= 0.5 ? 'in' : 'out';
     if (this.plan && this.plan.type === 'fade'){
       if (typeof FX !== 'undefined') FX.seamOpen(od);              // clears the seam's number, opens over 12 ms; a hand's filter stands
       if (od.shelf) DECKS.gainWrite(od.shelf.gain, 0, 0.05);       // the fade's bass cut
@@ -27116,9 +27222,13 @@ const MIXER = {
         else { try { d.filter.frequency.cancelScheduledValues(t); d.filter.frequency.setValueAtTime(FILTER_OPEN, t); } catch (e){} }
       }
       // clear any scheduled bass-swap ramp so a fade's shelf automation can't
-      // keep pulling the low end down after the seam has ended
+      // keep pulling the low end down after the seam has ended — through the
+      // arbiter, held where it is and glided flat: a bare cancel and set here
+      // undid the hold cancel() and finish() had just made, and stepped the
+      // shelf flat in one sample (a cancel mid-blend jumped B's lows 14 dB)
       if (d.shelf){
-        try { d.shelf.gain.cancelScheduledValues(t); d.shelf.gain.setValueAtTime(0, t); } catch (e){}
+        if (typeof DECKS !== 'undefined' && DECKS.gainWrite) DECKS.gainWrite(d.shelf.gain, 0, 0.006);
+        else { try { d.shelf.gain.cancelScheduledValues(t); d.shelf.gain.setValueAtTime(0, t); } catch (e){} }
       }
       // stop feeding the echo — the delay's own feedback rings the tail out
       if (d.echoSend){
@@ -40969,10 +41079,11 @@ const SEGUE = {
     this.pending = false; this.big = false; this.waited = 0; this.target = -1;
   },
   /* THE MIXER'S CUE. `at` is the seam's origin on the audio clock; the change
-     lands `delay` after it. Null withdraws a cue (the seam was cancelled). */
-  cueSeam(plan, overlap, at){
+     lands `delay` after it — on the bass swap's bar line, for a beatmix that
+     placed one (`hand`). Null withdraws a cue (the seam was cancelled). */
+  cueSeam(plan, overlap, at, hand){
     if (!plan){ this.seam = null; return; }
-    const cue = seamSceneCue({ plan, overlap, auto: director.auto, dwell: director.dwell, reduced: reducedMotion });
+    const cue = seamSceneCue({ plan, overlap, hand, auto: director.auto, dwell: director.dwell, reduced: reducedMotion });
     if (!cue.fire || !AE.ctx){ this.seam = null; return; }
     this.seam = { at: (at != null ? at : AE.ctx.currentTime) + cue.delay, big: cue.big, dur: cue.dur, type: plan.type };
   },
