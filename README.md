@@ -204,8 +204,9 @@ nothing, and any machine reuses the cache. WAV decodes natively; MP3 needs
 `ffmpeg` on PATH; both need `numpy`.
 
 `make_catalog.py doctor` validates: schema v2, every mandatory field, art per
-album, no duplicate hashes, fingerprint-index currency, catalog size against
-the 500 KB gzip budget, and N sampled track URLs probed for
+album, no duplicate hashes, fingerprint-index currency, no record losing the
+`mix.stems` block the committed catalog gave it, catalog size against the
+1792 KB gzip budget, and N sampled track URLs probed for
 `access-control-allow-origin: *` + HTTP 206 (skippable with `--no-net`). Exit
 is nonzero on any failure, and `publish.sh` is gated on it.
 

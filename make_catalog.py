@@ -29,7 +29,8 @@ Usage:
   make_catalog.py doctor [--samples N] [--no-net]
 
 `doctor` is the monthly once-over: schema, mandatory fields, art, duplicate
-hashes, fingerprint-index currency, sampled CORS/Range probes, size budgets.
+hashes, fingerprint-index currency, stems kept against the committed catalog,
+sampled CORS/Range probes, size budgets.
 Nonzero exit on any failure so it can gate publish.sh.
 """
 
@@ -66,7 +67,13 @@ DNA_ROOT = Path("dna")
 # truth. A few hundred real tracks land near 1 MB; the ceiling below keeps an
 # honest alarm. Past it, the graduation path is per-track score sidecars
 # fetched on play — not fatter catalogs.
-CATALOG_BUDGET_GZ = 1536 * 1024
+# 1792 KB, not 1536: the shipped 267-record catalog is already 1617 KB gzipped
+# — the stems (mix.stems, ~759 KB) and the score (env, ~807 KB) are nearly all
+# of it — and the sidecars wait, because both stages read mix.stems from the
+# catalog itself (the booth's trackStems(), tvOS Catalog.swift). Under the old
+# ceiling the doctor failed the shipped catalog, and publish.sh (set -e)
+# stopped at its step 3 with docs/catalog.json rewritten but uncommitted.
+CATALOG_BUDGET_GZ = 1792 * 1024
 
 
 # ---------------------------------------------------------------- helpers
@@ -662,6 +669,18 @@ def build(args):
             if delta is not None and "grid" in mix:
                 mix["grid"] = round(float(mix["grid"]) + float(delta), 3)
                 mix["gridFixed"] = True
+            # THE STEMS RIDE ALONG. tools/stems.py writes mix.stems into the
+            # catalog (Demucs, offline, hours of CI), never into the cache, so
+            # a mix block rebuilt from the cache has none — and every publish
+            # stripped them from all 267 records. Stems depend on the audio
+            # bytes alone: a move, a retag, a mixfix grid delta or a
+            # MIX_VERSION re-extract does not stale them, so a known sha keeps
+            # its block as it is, whatever its sv (stems.py _needs() re-
+            # separates an outdated one). A use-new replacement is a new sha
+            # and arrives without — stems.yml separates it after the push.
+            prior_mix = was["track"].get("mix") if was else None
+            if isinstance(prior_mix, dict) and "stems" in prior_mix and "stems" not in mix:
+                mix["stems"] = prior_mix["stems"]
             entry = {"title": title, "file": filename,
                      "duration": raw["duration"], "sha256": sha,
                      "published": published, "mix": mix, "_raw": raw}
@@ -802,6 +821,30 @@ def probe_url(url, timeout=10):
         return r.status, {k.lower(): v for k, v in r.headers.items()}
 
 
+def committed_catalog():
+    """The catalog the last commit shipped, or None with no git, no commit,
+    or a catalog HEAD has never seen. `HEAD:./path` resolves from where the
+    doctor runs, so a scratch tree inside the repo (the tests' temp dirs)
+    skips the comparison instead of reading the repo's own catalog."""
+    try:
+        r = subprocess.run(["git", "show", f"HEAD:./{CATALOG_PATH.as_posix()}"],
+                           capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        cat = json.loads(r.stdout)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return cat if isinstance(cat, dict) else None
+
+
+def has_stems(tr):
+    m = tr.get("mix")
+    return isinstance(m, dict) and isinstance(m.get("stems"), dict)
+
+
 def doctor(args):
     problems = []
     ok = lambda m: print(f"  ✓ {m}")
@@ -887,6 +930,32 @@ def doctor(args):
         bad(f"fingerprint index stale for {stale} track(s) — run fingerprint.py index")
     else:
         ok("fingerprint index current")
+
+    # THE STEMS GATE. mix.stems is hours of offline separation that only the
+    # committed catalog holds; a build that drops it sends both stages back
+    # to the spectral band split for every record it touched. Compared by
+    # sha with what HEAD shipped: a record that had a stems block must still
+    # carry one, while a new or replaced record (a new sha) may arrive
+    # without — stems.yml separates it after the push.
+    head = committed_catalog()
+    if head is None:
+        print("  – stems gate skipped (no committed catalog to compare with)")
+    else:
+        had = {tr.get("sha256") for al in head.get("albums", [])
+               for tr in al.get("tracks", []) if tr.get("sha256") and has_stems(tr)}
+        now = {tr["sha256"]: (f"{al.get('tag')}/{tr.get('file')}", has_stems(tr))
+               for al in cat.get("albums", []) for tr in al.get("tracks", [])
+               if tr.get("sha256")}
+        lost = sorted(now[s][0] for s in had if s in now and not now[s][1])
+        if lost:
+            bad(f"{len(lost)} record(s) lost the mix.stems block the committed "
+                f"catalog gave them — e.g. {lost[0]}; rebuild with this "
+                "make_catalog.py (it carries stems over by sha) or restore "
+                "docs/catalog.json from git")
+        else:
+            kept = sum(1 for s in had if s in now)
+            ok(f"stems kept: {kept} record(s) still carry the mix.stems block "
+               "the committed catalog gave them")
 
     size = CATALOG_PATH.stat().st_size
     gz = len(gzip.compress(CATALOG_PATH.read_bytes()))

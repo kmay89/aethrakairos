@@ -9,7 +9,11 @@ identically to real encodes.
   python3 tests/test_pipeline.py
 """
 
+import base64
+import contextlib
+import gzip
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -28,6 +32,9 @@ import numpy as np
 import fingerprint as fp
 import features as ft
 import make_catalog as mc
+
+sys.path.insert(0, str(ROOT / "tools"))
+import stems as stemsmod
 
 
 # ---------------------------------------------------------------- synth
@@ -443,6 +450,45 @@ class TestCatalogBuild(TmpRepo):
         finally:
             ft.extract = orig
         self.assertEqual(calls, [], "re-run must recompute nothing")
+
+    def test_stems_survive_a_cache_hit_and_a_reextract(self):
+        # mix.stems is written into the catalog by tools/stems.py, never into
+        # the cache: a rebuild used to strip it from every record
+        self.masters({"A": {"01-x.mp3": synth_beat_track(124.0), "02-y.mp3": 12}})
+        self.build()
+        cat = self.catalog()
+        banked = {}
+        for i, (tag, tr) in enumerate(self.flat(cat)):
+            # the second block is an outdated version: carried as it is all the same
+            banked[f"{tag}/{tr['file']}"] = {
+                "sv": stemsmod.STEMS_VERSION - i, "hz": 12.0,
+                "d": "0919" * (3 + i), "b": "5555", "v": "0000", "o": "1234"}
+        self.assertEqual(stemsmod.reapply(cat, banked), 2)
+        Path("docs/catalog.json").write_text(json.dumps(cat, indent=1, ensure_ascii=False) + "\n")
+        want = {tr["sha256"]: json.dumps(tr["mix"]["stems"]) for _, tr in self.flat()}
+
+        def stems_by_sha():
+            return {tr["sha256"]: json.dumps(tr["mix"].get("stems")) for _, tr in self.flat()}
+
+        self.build()                                   # every record a cache hit
+        self.assertEqual(stems_by_sha(), want)
+        Path("features-cache.json").unlink()           # every record re-extracted
+        calls = []
+        orig = ft.extract
+        ft.extract = lambda p: calls.append(p) or orig(p)
+        try:
+            self.build()
+        finally:
+            ft.extract = orig
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(stems_by_sha(), want, "byte-identical, sha by sha")
+        # a new sha arrives without stems; the known ones keep theirs
+        write_wav("masters/A/03-z.mp3", synth_track(13))
+        self.build()
+        got = stems_by_sha()
+        self.assertEqual(len(got), 3)
+        self.assertEqual({s: v for s, v in got.items() if s in want}, want)
+        self.assertEqual([v for s, v in got.items() if s not in want], ["null"])
 
     def test_wav_in_audio_fails_build(self):
         self.masters({"A": {"01-x.mp3": 51}})
@@ -860,6 +906,65 @@ class TestDoctor(TmpRepo):
         cat = json.loads(Path("docs/catalog.json").read_text())
         first = Path("docs/audio/album-one") / cat["albums"][0]["tracks"][0]["file"]
         first.unlink()
+        self.assertEqual(self.doctor(), 1)
+
+    def test_stems_gate_compares_by_sha_with_the_committed_catalog(self):
+        self.seed()
+
+        def git(*a):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
+                            "-c", "commit.gpgsign=false", *a],
+                           check=True, capture_output=True)
+
+        def save(cat):
+            Path("docs/catalog.json").write_text(json.dumps(cat, indent=1, ensure_ascii=False) + "\n")
+
+        git("init", "-q")
+        cat = self.catalog()
+        cat["albums"][0]["tracks"][0]["mix"]["stems"] = {"sv": 2, "hz": 12.0, "d": "0919"}
+        save(cat)
+        git("add", "docs/catalog.json")
+        git("commit", "-q", "-m", "shipped")
+        self.assertEqual(self.doctor(), 0, "kept, and a record never separated is no loss")
+        # a new record (a new sha) arrives without stems: tolerated
+        write_wav("masters/Album One/03-gamma.mp3", synth_track(63))
+        self.build()
+        self.assertEqual(len(self.flat()), 3)
+        self.assertEqual(self.doctor(), 0)
+        # a build that drops a block HEAD shipped fails the publish
+        cat = self.catalog()
+        stems = cat["albums"][0]["tracks"][0]["mix"].pop("stems")
+        save(cat)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.doctor(), 1)
+        self.assertIn("1 record(s) lost the mix.stems block", out.getvalue())
+        # …but a sha the catalog no longer carries (replaced by a new name) is not a loss
+        cat["albums"][0]["tracks"][0]["sha256"] = "0" * 64
+        save(cat)
+        self.assertEqual(self.doctor(), 0)
+        self.assertTrue(stems)
+
+    def test_size_budget_holds_the_shipped_catalog(self):
+        # the shipped catalog is 1617 KB gzipped (stems ~759 KB + score
+        # ~807 KB): the old 1536 KB ceiling failed it and stopped publish.sh
+        self.seed()
+        cat = self.catalog()
+        rng = np.random.default_rng(5)
+
+        def pad_to(kb):
+            n = kb * 1024
+            for _ in range(4):
+                cat["pad"] = base64.b64encode(rng.bytes(max(0, n))).decode()
+                text = (json.dumps(cat, indent=1, ensure_ascii=False) + "\n").encode()
+                n += kb * 1024 - len(gzip.compress(text))
+            Path("docs/catalog.json").write_bytes(text)
+            got = len(gzip.compress(text)) / 1024
+            self.assertAlmostEqual(got, kb, delta=2)
+
+        pad_to(1617)
+        self.assertEqual(self.doctor(), 0)
+        pad_to(1860)
         self.assertEqual(self.doctor(), 1)
 
 
