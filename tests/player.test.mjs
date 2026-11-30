@@ -721,6 +721,7 @@ function mixerRig(o){
     'xfaderPosFromSeam', 'xfaderHeld', 'seamPhaseTrim', 'seamPhaseErr', 'seamNudge', 'MIX_STYLES', 'MIX_STYLE_ORDER', 'styleExitBase']) env[k] = S[k];
   for (const k of ['seamBarErr', 'seamBarMiss', 'seamBarWrap', 'seamBarBeat', 'seamTake', 'equalPowerXfade', 'IOS_SEAM_SEEK', 'IOS_SEAM_SEEKS', 'SEAM_WAKE_S', 'SEAM_WAKE_MIN', 'SEAM_WAKE_TOL']) env[k] = S[k];   // the take and the wake (P9)
   env.clamp = (v, a, b) => v < a ? a : (v > b ? b : v); env.ratesHeld = () => !!o.held;   // (o.held: an iPhone's decks in the graph)
+  player.commitMix = function(i, opts){ this.cur = i; this.deferred = !!(opts && opts.deferUi); }; player.flushMixUi = function(){ this.flushes = (this.flushes || 0) + 1; };   // (the commit's UI half: commitMix defers, flushMixUi draws)
   const M = new Function(...Object.keys(env), 'return ' + src + ';')(...Object.values(env));
   let arms = 0;
   Object.assign(M, { arm(){ arms++; }, _uncue(){}, _cueHolds: () => false, _cueStop(){}, _warmB(){}, _clearPreloadListener(){}, _armSampler(){} });
@@ -913,6 +914,26 @@ test('the parked deck is woken on its roll point ahead of the seam, and fire() t
   for (const [why, set] of [['a hand\'s record', q => { q.DECKS.slots[1].owner = 'hand'; }], ['rolling', q => { q.B.a.paused = false; }], ['not warmed', q => { q.B._warmed = false; }], ['a cue', q => { q.M._cue = {}; }]]){
     const q = rig(); set(q); q.M._wakeB(q.A, exitAt - 1.0, exitAt); assert.equal(q.seeks, 0, why + ': not woken');
   }
+});
+test('the commit\'s UI waits for the latch: fire() commits the record and draws nothing; the latch, a cancel, a hand, the end or 2.5 s draws it', () => {
+  const cm = html.slice(html.indexOf('  commitMix(i, opts){'), html.indexOf('  uncommitMix(){'));
+  assert.match(cm, /if \(opts && opts\.deferUi\) this\._mixUiDue = true;\s*else \{ this\._mixUiDue = false; this\.refreshTitle\(\); this\.renderList\(\); updateMediaSession\(\); \}/, 'commitMix: the list, title and Now Playing (37-57 ms) behind deferUi');
+  assert.match(cm, /flushMixUi\(\)\{\s*if \(!this\._mixUiDue\) return;\s*this\._mixUiDue = false;\s*this\.refreshTitle\(\);\s*this\.renderList\(\);\s*updateMediaSession\(\);/, 'flushMixUi draws it once');
+  assert.match(html, /uncommitMix\(\)\{[\s\S]{0,300}this\._mixUiDue = false;/, 'an un-commit draws its own');
+  const r = mixerRig(); r.arm(); r.M.fire(0);
+  assert.ok(r.player.deferred && !r.player.flushes, 'a beatmix\'s fire defers the UI');
+  assert.match(html, /if \(p\.type === 'beatmix'\) this\._uiT = setTimeout\(\(\) => player\.flushMixUi\(\), 2500\);/, '…with a 2.5 s backstop');
+  r.read = (tA, tB) => { r.A.a.currentTime = tA; r.B.a.currentTime = tB; r.M._sample(); };
+  const per = S.glideRates(124, 126, 0).rateB, on = tA => 0.5 + (tA - 100) * per;
+  r.read(99.95, on(99.95)); r.read(99.96, on(99.96));
+  assert.ok(r.M._latched && r.player.flushes === 1, 'drawn at the latch');
+  for (const end of ['cancel', 'yield', 'finish']){
+    const q = mixerRig(); q.arm(); q.M.fire(0); q.player.flushes = 0;
+    if (end === 'cancel') q.M.cancel('route'); else if (end === 'yield'){ q.AE.ctx.currentTime = q.M.audioT0; q.M.yield(); } else q.M.finish();
+    assert.ok(q.player.flushes >= 1, end + ' draws it');
+  }
+  const fade = mixerRig({ plan: { type: 'fade', seconds: 3 } }); fade.arm(); fade.M.fire(0);
+  assert.ok(!fade.player.deferred, 'a fade draws at once (no take to protect)');
 });
 test('drift trim is proportional, clamped, and signed right', () => {
   assert.ok(S.driftTrim(0.01) > 0, 'behind → speed up');

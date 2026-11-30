@@ -13406,11 +13406,24 @@ const player = {
     this._trackStarted();                  // the first-run lessons watch track changes
     HIST.start(track);
     this._decksChanged([track, leaving]);
+    /* THE UI HALF WAITS FOR THE LATCH (opts.deferUi: a beatmix's fire). The
+       list, the title and the Now Playing card cost 37-57 ms of main thread,
+       and at fire() that is the very window in which the take measures B and
+       seeks or pulls it onto its bar — a long task there is a start latched
+       off its beat. Everything above is the commit; flushMixUi draws it: at
+       the latch, a cancel, a hand's take, the seam's end, or 2.5 s on, whatever
+       happens (MIXER). */
+    updatePlayIcon();
+    if (opts && opts.deferUi) this._mixUiDue = true;
+    else { this._mixUiDue = false; this.refreshTitle(); this.renderList(); updateMediaSession(); }
+    PERSIST.poke();
+  },
+  flushMixUi(){
+    if (!this._mixUiDue) return;
+    this._mixUiDue = false;
     this.refreshTitle();
     this.renderList();
-    updatePlayIcon();
     updateMediaSession();
-    PERSIST.poke();
   },
   /* THE INVERSE OF commitMix: a hand pulled a yielded seam back to the
      record it was leaving. That record is current again (it never stopped),
@@ -13422,6 +13435,7 @@ const player = {
     const i = this.cur;
     const back = this.history.length ? this.history.pop() : -1;
     if (back < 0 || !this.tracks[back]) return false;
+    this._mixUiDue = false;                  // (a commit's deferred UI: drawn below, for the record back on air)
     HIST.leave(this.tracks[i], 'skip');
     this.cur = back;
     this._committedNext = this.tracks[i] ? i : null;
@@ -25687,6 +25701,7 @@ const MIXER = {
        A hand's parked blend ('manual') still hands over (xfaderCancelMode). */
     if (this.phase === 'running' && XFADER_STEP_ASIDE.indexOf(reason) >= 0) return;
     this._stopSampler();
+    player.flushMixUi();                               // a commit's UI still waiting for its latch is drawn, whatever ends the seam
     if (this._fireT){ clearInterval(this._fireT); this._fireT = null; }
     this._fireAt = null;
     // a cue rolling for the plan being let go of is stopped and parked again
@@ -26596,7 +26611,9 @@ const MIXER = {
     this.outTrack = player.tracks[player.cur] || null;   // the booth watches the handover
     this._seamBy = 'auto';
     AE.active = 1 - AE.active;
-    player.commitMix(this.next);
+    player.commitMix(this.next, { deferUi: p.type === 'beatmix' });   // (the list, title and Now Playing wait for the latch: flushMixUi)
+    clearTimeout(this._uiT);
+    if (p.type === 'beatmix') this._uiT = setTimeout(() => player.flushMixUi(), 2500);   // …or 2.5 s, whatever the take does
     // the handle: the seam's curves own the level from here (both faders open
     // at the seam's origin — inaudible, see DECKS.autoStart), and run() paints
     // the handle from f so what is drawn is what is heard
@@ -26893,6 +26910,7 @@ const MIXER = {
     this.phase = 'manual';
     this._seamBy = 'hand';
     syncMixHud();
+    player.flushMixUi();                               // the hand has the seam: the commit's UI is drawn now
     window.__mixYielded = (window.__mixYielded || 0) + 1;   // the probes count the hand-overs
     return f;
   },
@@ -27074,6 +27092,7 @@ const MIXER = {
     this._pull = 0;
     this._errs = [];
     this._applyRates(f);
+    player.flushMixUi();                               // the commit's UI, held off the take (commitMix's deferUi)
   },
   /* does the plan's bar still say where B must be? Not under a hand (the
      handle, a loop, a beat jump, any booth hand since fire — DECKS.hand
@@ -27190,6 +27209,7 @@ const MIXER = {
     const plan = this.plan, sceneHeld = !!this._sceneHeld;
     this._sceneHeld = false;
     this._stopSampler();
+    player.flushMixUi();
     this._cueStop(); this._cue = null;                 // (fire consumed any cue; nothing of it may outlive the seam)
     this._cueVetoRec = null;                           // the record a hand touched is on air now, or gone
     const od = this.outDeck, nd = AE.decks[AE.active];
