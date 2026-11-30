@@ -24429,10 +24429,16 @@ const PLATTER = {
   brakeTau:    0.18,   // s — the crawl's own time constant
   handTau:     0.007,  // s — the record under a finger following the finger (the slipmat's give)
   handLead:    0.014,  // s — how far behind the finger's PLACE the record may run (with handTau: ζ ≈ 0.7, ~16 Hz — the mouse's feel; a finger is tighter, see VINYL.feel)
-  handPeriod:  0.0167, // s — a finger's sample period until two of its samples have said (platterHandFollow carries its speed for one, lets go over the next)
+  handPeriod:  0.0167, // s — a finger's sample period until two of its samples have said (platterHandFollow carries its speed while the next is due, then holds the record)
   handDtMin:   0.004,  // s — the shortest period believed (a 240 Hz pen)
-  handDtMax:   0.025,  // s — …and the longest: past it a stream is a finger at rest, not a slow feed
+  handDtMax:   0.045,  // s — …and the longest: a 30 Hz feed (iOS Low Power Mode, a main thread drawing the booth at 30 fps) is a slow feed, not a finger stopping every period — capped at 25 ms it was read as stopped before each sample and stopped and lunged thirty times a second
   handSlack:   0.006,  // s — a sample's lateness past its period before the finger is read as stopped (a block, the message's way, a frame's jitter)
+  handLatCreep: 0.0005, // s — the delivery latency is a min of now − sample time, and creeps up this much per message (a min that never rose kept one lucky delivery for good)
+  handJitMax:  0.012,  // s — the jitter on top of it is a decaying max, capped at a period and this (a 40 ms hitch is not jitter: left on the books it ran the next plant 60 ms past the finger)
+  handJitDecay: 0.9,   // × per message — …and a hitch leaves the books within a few samples, not after a second
+  handGoOn:    0.5,    // × — a sample after a rest that carries the finger on at under half its old speed says the finger had stopped
+  handRest:    0.1,    // s — …and only a gap this long between two of its samples is a rest,
+  handRestK:   3,      // × — …and this many of its own steps: a slow drag over whole pixels moves a step at a time, 20–300 ms apart, and a step is not a rest
   releaseTau:  0.09,   // s — the finger lifted: the motor takes the record back through the mat
   backspin:   -3.5,    // × — the flick a backspin gives the platter
   backspinTau: 0.35,   // s — and how it dies away (a thrown record is mostly air drag)
@@ -24509,37 +24515,46 @@ function platterHandFollow(S, unit, now){
      by the time this block renders, and a spring that runs after a place sits
      a whole `lead` behind a finger that keeps moving (it needs that distance
      to make the speed): both are the finger's own speed times a time, so the
-     place is carried on by that — age plus lead plus the spring's own time
-     constant, for one period of the finger's own (below) — and the record is
-     on the finger at a steady drag. */
+     place is carried on by that — age plus lead — for as long as the finger's
+     next sample is not yet due, and the record is on the finger at a steady
+     drag. */
   let to = S.handTo;
-  if (S.handV !== 0 && typeof now === 'number' && S.handAtT >= 0){
+  const timed = typeof now === 'number' && S.handAtT >= 0;
+  if (timed){
     const age = now - S.handAtT, dt = S.handDt > 0 ? S.handDt : PLATTER.handPeriod;
-    /* FOR ONE PERIOD, THEN LET GO. The finger's next sample is due within its
-       own period (handDt, read from its last two): until then its place is
-       carried on at its speed, continuously — a carry that saturated at a
-       fixed 20 ms made a STAIRCASE of a steady drag (the target held still
-       between samples and jumped at each: the rate swung 0.7–1.2× sixty times
-       a second). Past one period with no sample the finger has stopped, and
-       the carry is let go over the next period, so the spring eases the
-       record onto the place instead of running 20 ms past it and springing
-       back. The overshoot a hard plant can leave is bounded by one period of
-       the finger's speed, and a hand that stops slows across several samples. */
-    const late = dt + PLATTER.handSlack;   // a sample is LATE past one period plus a block and the message's own way — not at a period's end, which the delivery alone crosses
-    if (age > 0 && age < late) to += S.handV * ((age < dt ? age : dt) + lead);
-    else if (age >= late){
-      /* THE FINGER'S FRAME MOVES TO THE RECORD. Past one period the finger has
-         stopped, and the record, carried a lead ahead, is past its place by up
-         to one period of its speed. Springing it BACK was 20 ms of music played
-         backwards at every stop; a record a few milliseconds of music past a
-         planted finger is nothing anyone hears. So the finger's place is moved
-         to the record (the deltas of its next samples go on from there) and
-         the spring stops the record where it is. */
+    const lat = S.handLat > 0 ? S.handLat : 0, jit = S.handJit > 0 ? S.handJit : 0;
+    /* LATE IS JUDGED BY ARRIVAL. The next sample is due one period (handDt:
+       the finger's own, or its deliveries', whichever is longer) after this
+       one ARRIVED, give or take a block and the deliveries' own jitter —
+       not after its timestamp is a period old: a sample that left 8 ms late
+       is a period old 8 ms early, and judged by its age a steady drag read
+       as stopped at every sample. While it is on time the carry reaches the
+       whole wait (a period, the delivery's latency and its jitter): a carry
+       that saturated early made a STAIRCASE of a steady drag. */
+    const since = S.handArr >= 0 ? now - S.handArr : age;
+    if (S.handV !== 0 && since <= dt + PLATTER.handSlack + jit){
+      if (age > 0){ const reach = dt + lat + jit; to += S.handV * ((age < reach ? age : reach) + lead); }
+    } else {
+      /* THE FINGER HAS STOPPED, OR ITS NEWS IS LATE. The record, carried on,
+         is past the finger's last place by up to the carry's reach. Springing
+         it BACK was 20 ms of music played backwards at every stop; moving the
+         finger's frame up to the record every period was a runaway (a steady
+         drag moved the record 1.2–2.1× as far as the finger). So the record
+         is held where it is, and how far it is past the place is kept in
+         pendingOver for the next sample to settle (vinylCommand 'handAt'):
+         spent once, on the finger's frame, if that sample says the finger had
+         really stopped; dropped if the finger was moving all along. */
       const over = S.pos - S.handTo;
-      if (over * S.handV > 0){ S.handFrom += over; S.handTo += over; S.handToLast += over; to = S.handTo; }
+      if (over * S.handDir > 0){ S.pendingOver = over; to = S.pos; }
     }
   }
-  const r = (to - S.pos) / (unit * lead);
+  let r = (to - S.pos) / (unit * lead);
+  /* NEVER AGAINST THE STROKE. A finger whose samples have only gone forward
+     never plays the record backwards: a record held past a slow finger's
+     pixel step waits for the finger to reach it (the music is exact) — the
+     spring pulling it back was 30–118 ms of music backwards a second on a
+     forward drag over whole pixels. */
+  if (timed && r * S.handDir < 0) r = 0;
   S.hand = r > PLATTER.maxRate ? PLATTER.maxRate : r < -PLATTER.maxRate ? -PLATTER.maxRate : r;
 }
 // a turn of the platter is VINYL_REV_SEC of music: an angle moved in dt seconds is a rate
@@ -24605,6 +24620,10 @@ function makeVinyl(sr, seconds){
     handLead: 0, handTau: 0,              // this hand's feel (0: the table's)
     handV: 0, handAtT: -1, handToLast: 0, // the finger's speed (tape frames/s) and when it was last seen, on this clock
     handDt: 0,                            // the finger's own sample period (s), from its last two samples; 0 until it has said
+    handArr: -1, handGap: 0,              // when its last sample ARRIVED (this clock), and the deliveries' own smoothed period
+    handLat: -1, handJit: 0,              // the delivery's latency (a creeping min of now − sample time) and its jitter (a decaying max)
+    handDir: 0, pendingOver: 0,           // which way the finger last moved; how far the record was held past its place, for the next sample to settle
+    handStep: 0,                          // the finger's own smoothed time between moves (s), however slow: what a rest is measured against
     clkOff: Infinity,                     // the main thread's clock to this one, learned from the fastest message (a min)
     rateLast: 1,                          // the rate the last block ended on: the next ramps from it, sample by sample
     snapFrom: -1, snapU: 0, snapStep: 1 / (VINYL_RAMP_SEC * rate),   // a head being crossed out of
@@ -24838,7 +24857,8 @@ function vinylCommand(S, m, now){
     }
   } else if (m.op === 'release'){ S.engaged = false; S.hand = null; S.script = null; S.snapAt = -1; S.snapRelease = false; }
   else if (m.op === 'hand'){ S.hand = (typeof m.v === 'number' && isFinite(m.v)) ? m.v : null; S.script = null; }
-  else if (m.op === 'grab'){ S.handFrom = S.pos; S.handTo = S.pos; S.handToLast = S.pos; S.hand = 0; S.script = null; S.snapAt = -1; S.handV = 0; S.handAtT = -1; S.handDt = 0; S.clkOff = Infinity; }   // (the clock offset is re-learned per grab)
+  else if (m.op === 'grab'){ S.handFrom = S.pos; S.handTo = S.pos; S.handToLast = S.pos; S.hand = 0; S.script = null; S.snapAt = -1; S.handV = 0; S.handAtT = -1; S.handDt = 0; S.clkOff = Infinity;
+    S.handArr = -1; S.handGap = 0; S.handLat = -1; S.handJit = 0; S.handDir = 0; S.pendingOver = 0; S.handStep = 0; }   // (the clock offset, the deliveries and the stroke are re-learned per grab)
   else if (m.op === 'handAt'){
     // x: seconds of music the finger has turned the record since the grab
     if (typeof m.x === 'number' && isFinite(m.x) && S.hand != null && !S.script){
@@ -24857,17 +24877,68 @@ function vinylCommand(S, m, now){
              losing ground to the main one: an underrun), the last sample's time
              moves with it — else the speed below is read across two bases, and a
              30 ms drop made a 1× drag an 8× lunge for a sample. */
-          if (off < S.clkOff){ if (S.handAtT >= 0 && S.clkOff < Infinity) S.handAtT += off - S.clkOff; S.clkOff = off; }
+          if (off < S.clkOff){
+            if (S.handAtT >= 0 && S.clkOff < Infinity){ S.handAtT += off - S.clkOff; if (S.handLat >= 0) S.handLat -= off - S.clkOff; }
+            S.clkOff = off;
+          }
         }
         const at = S.clkOff < Infinity ? m.ts / 1000 + S.clkOff : now;
-        const dt = at - S.handAtT;
+        const dt = at - S.handAtT, T = PLATTER;
+        if (!(S.handAtT >= 0)) S.pendingOver = 0;   // a new run of samples: nothing held is this run's to settle
+        /* THE SAME PLACE AGAIN IS NO NEWS (a pressure change, a still finger's
+           sub-pixel jitter rounding back): read as the finger moving at zero it
+           sprang a held record back, and it hid the rest from the next real
+           move. The finger is where it was; the hold goes on. */
+        else if (dt > 0.002 && S.handTo === S.handToLast) return S;
+        /* THE DELIVERIES, on this clock. A sample's lateness is judged by when
+           it ARRIVED (platterHandFollow), so the deliveries are learned: their
+           period (messages landing on one block are one delivery — 120 Hz
+           pairs inside a 60 Hz frame are a 60 Hz feed), their latency (a min,
+           creeping up) and their jitter on top (a decaying max, capped: a
+           40 ms hitch must not stay on the books for a second). */
+        if (S.handArr >= 0 && now - S.handArr > 0.001){
+          const g = now - S.handArr < T.handDtMax ? now - S.handArr : T.handDtMax;
+          S.handGap = S.handGap > 0 ? S.handGap + (g - S.handGap) * 0.25 : g;
+        }
+        S.handArr = now;
+        const lat = now - at > 0 ? now - at : 0;
+        S.handLat = S.handLat >= 0 && S.handLat + T.handLatCreep < lat ? S.handLat + T.handLatCreep : lat;
         if (S.handAtT >= 0 && dt > 0.002){
-          const v = (S.handTo - S.handToLast) / dt, cap = PLATTER.maxRate * (S.tsr || S.sr);
-          S.handV = v > cap ? cap : v < -cap ? -cap : v;
-          S.handDt = dt < PLATTER.handDtMin ? PLATTER.handDtMin : dt > PLATTER.handDtMax ? PLATTER.handDtMax : dt;   // the finger's own period (platterHandFollow)
+          const d = S.handTo - S.handToLast, v = d / dt, cap = T.maxRate * (S.tsr || S.sr);
+          /* A HELD RECORD IS SETTLED ONCE, by the first sample that moves. The
+             finger had stopped — it went back the other way, or came on after
+             a real rest at under half its old speed — and the music the
+             record ran on past its place is the finger's: its frame moves up
+             to the record, once, and the next deltas go on from there (no
+             spring-back). Otherwise it was moving all along (a late frame, a
+             slow drag's pixel step) and the hold is forgotten: the record
+             waits for the finger to reach it, and the music stays exact —
+             moving the frame at every pixel step ran a slow drag away. */
+          let settled = false;
+          if (S.pendingOver !== 0 && d !== 0){
+            const back = d * S.pendingOver < 0;
+            const rest = dt > T.handRest && dt > T.handRestK * S.handStep && Math.abs(v) < T.handGoOn * Math.abs(S.handV);
+            if (back || rest){ S.handFrom += S.pendingOver; S.handTo += S.pendingOver; S.handToLast += S.pendingOver; settled = true; }
+            S.pendingOver = 0;
+          }
+          if (d !== 0){
+            S.handDir = d > 0 ? 1 : -1;
+            const g = S.handStep > 0 && dt > 2 * S.handStep ? 2 * S.handStep : dt;   // (a rest is not a step: it moves the estimate at most twofold)
+            S.handStep = S.handStep > 0 ? S.handStep + (g - S.handStep) * 0.25 : g;
+          }
+          /* ACROSS A STOP, OR A GAP LONGER THAN A REST, the place is news but
+             the speed is not: it is the rest's average, and carried on it (over
+             a period read off the rest) ran a one-pixel wiggle 10 ms of music
+             past the finger. No carry until a second sample says how fast the
+             finger goes, and the rest is not its period. */
+          S.handV = settled || dt > T.handRest ? 0 : v > cap ? cap : v < -cap ? -cap : v;
+          const p = dt < T.handDtMin ? T.handDtMin : dt > T.handDtMax ? T.handDtMax : dt;   // the finger's own period…
+          if (!settled) S.handDt = p > S.handGap ? p : S.handGap;                            // …or its deliveries', whichever is longer (platterHandFollow)
         } else if (!(S.handAtT >= 0)) S.handV = 0;
+        const jc = S.handDt > 0 && S.handDt < T.handJitMax ? S.handDt : T.handJitMax, j = lat - S.handLat;
+        S.handJit = S.handJit * T.handJitDecay > (j < jc ? j : jc) ? S.handJit * T.handJitDecay : (j < jc ? j : jc);
         if (!(S.handAtT >= 0) || dt > 0.002){ S.handAtT = at; S.handToLast = S.handTo; }
-      } else { S.handV = 0; S.handAtT = -1; }
+      } else { S.handV = 0; S.handAtT = -1; S.pendingOver = 0; }
     }
   }
   else if (m.op === 'lift'){ S.hand = null; }
