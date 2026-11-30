@@ -935,6 +935,18 @@ test('the commit\'s UI waits for the latch: fire() commits the record and draws 
   const fade = mixerRig({ plan: { type: 'fade', seconds: 3 } }); fade.arm(); fade.M.fire(0);
   assert.ok(!fade.player.deferred, 'a fade draws at once (no take to protect)');
 });
+test('fire() places B phase-true: the lead-in is carried at B\'s rate, so B is on its bar the moment it rolls', () => {
+  for (const [bpmB, lead] of [[126, 1.0], [120, 1.0], [124, 1.0], [126, 0.3]]){
+    const r = mixerRig({ plan: { bpmB, startB: 8, lead } }); r.A.a.currentTime = 100 - lead; r.arm(); r.M.fire(0);
+    const e = S.seamBarErr(r.A.a.currentTime, r.B.a.currentTime, r.M.plan);
+    assert.ok(Math.abs(e) < 1e-9, `124 → ${bpmB}, a ${lead} s lead: on its bar · ${(e * 1000).toFixed(2)} ms (one-for-one was ${(lead * (1 - 124 / bpmB) * 1000).toFixed(1)} ms out)`);
+  }
+  // a late call is still placed from where A actually is (seamEntry's slip), and never before the top of B's file
+  const late = mixerRig({ plan: { startB: 8 } }); late.A.a.currentTime = 100.114; late.arm(); late.M.fire(0);
+  assert.ok(Math.abs(S.seamBarErr(late.A.a.currentTime, late.B.a.currentTime, late.M.plan)) < 1e-9, 'a frame late: still on its bar');
+  const top = mixerRig({ plan: { bpmB: 120, startB: 0.5 } }); top.A.a.currentTime = 99.5; top.arm(); top.M.fire(0);
+  assert.ok(top.B.a.currentTime >= 0, 'never before 0:00');
+});
 test('drift trim is proportional, clamped, and signed right', () => {
   assert.ok(S.driftTrim(0.01) > 0, 'behind → speed up');
   assert.ok(S.driftTrim(-0.01) < 0, 'ahead → slow down');

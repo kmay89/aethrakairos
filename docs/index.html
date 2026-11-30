@@ -26687,10 +26687,20 @@ const MIXER = {
     if (typeof COLOR !== 'undefined') COLOR.seam(B, p, this.overlap);
   },
 
-  /* WHERE fire() ROLLS B FROM for A at tA: the grids agree (seamEntry), plus
-     the start latency the seams have measured (_startLat), at B's rate */
+  /* WHERE fire() ROLLS B FROM for A at tA: the grids agree, plus the start
+     latency the seams have measured (_startLat), at B's rate.
+     PHASE-TRUE. seamEntry carries A's slip one for one — right for A's
+     lateness past a bar line, wrong for the lead-in, which B covers at ITS
+     rate: placed a lead early by seamEntry, B arrived lead × (1 − rateB)
+     off its downbeat — 8 ms in the fixture, 16 ms with the usual 1 s lead
+     at 124 → 126 — and a seam whose take was eaten by a block latched that
+     residual as it stood. So the slip seamEntry finds (clamped as it clamps
+     it) is carried at rateB / rateA, the map seamCueTarget rolls the cue on. */
   _rollPoint(p, tA){
-    return seamEntry(p, tA) + (this._startLat || 0) * (glideRates(p.bpmA, p.bpmB, 0).rateB || 1) * seamPitchCarry(DECKS.pitch(AE.active), 0);   // (the on-air pitch fire() reads as _pA: the wake rolls before it does)
+    const lat = (this._startLat || 0) * (glideRates(p.bpmA, p.bpmB, 0).rateB || 1) * seamPitchCarry(DECKS.pitch(AE.active), 0);   // (the on-air pitch fire() reads as _pA: the wake rolls before it does)
+    if (!(p.bpmA > 0) || !(p.bpmB > 0)) return seamEntry(p, tA) + lat;
+    const g = glideRates(p.bpmA, p.bpmB, 0), b = p.startB || 0;
+    return Math.max(0, b + (seamEntry(p, tA) - b) * (g.rateB / g.rateA)) + lat;
   },
   /* WAKE THE PARKED DECK. A paused element parked for half a minute is
      idle-suspended by the browser, and its play() then answers with the
