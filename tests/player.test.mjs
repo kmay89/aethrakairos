@@ -5840,8 +5840,15 @@ test('seamServo: B\'s offset is a glide — slewed per second whatever the step,
   assert.ok(Math.abs(tk.off - law(0.03, V.low.slew)) < 1e-6, 'the take leans ' + (tk.off * 100).toFixed(2) + ' % for 30 ms, not 15 %');
   assert.equal(S.seamServo({ off: 0.02 }, NaN, 0.008, 0.01, { pull: 0.15 }).off < 0.02, true, 'no read (a seek re-windowed them): the lean comes off');
   // a lean beyond the level's cap (B got louder mid-lean) comes off at the quieter level's pace
-  const over = S.seamServo({ off: 0.05 }, 0.01, 0.1, 0.5);
-  assert.ok(Math.abs(cents(0.05, over.off) / Math.min(V.low.slew * 0.1, V.low.step) - 1) < 0.06 && over.off > V.heard.cap, 'over the cap: unwound at 28 cents/s toward it');
+  const over = S.seamServo({ off: 0.013 }, 0.01, 0.1, 0.5);
+  assert.ok(Math.abs(cents(0.013, over.off) / Math.min(V.low.slew * 0.1, V.low.step) - 1) < 0.06 && over.off > V.heard.cap, 'over the cap: unwound at 28 cents/s toward it');
+  const skip = S.seamServo({ off: 0.05 }, 0.01, 0.1, 0.5);
+  assert.ok(Math.abs(cents(0.05, skip.off) / V.quiet.step - 1) < 0.06, '…a take\'s lean beyond the −24..−18 dB cap (a level skipped: a stall, a hand) at the take\'s own pace');
+  // starved: steps a second apart — the law plans with what one capped write per gap can land, and a reserve as long as the gap
+  let fed = {}, starved = {};
+  for (let k = 0; k < 100; k++){ fed = S.seamServo(fed, 0.01, 0.1, 0.5, { frozen: true }); starved = S.seamServo(starved, 0.01, 0.1, 0.5, { frozen: true, every: 1 }); }
+  const s5 = V.heard.step * S.SEAM_CENT, landable = s5 * (Math.sqrt(1 + 2 * 0.01 / s5) - 1);
+  assert.ok(fed.off === V.heard.cap && Math.abs(starved.off - landable) < 1e-9, 'a second a step: ' + (starved.off * 100).toFixed(3) + ' % (what 5 cents a second lands, a second in reserve), not ' + (fed.off * 100).toFixed(2) + ' %');
   // the integrator: learns only near the lock, frozen in the take, on held rates and inside the deadband
   assert.ok(S.seamServo({ off: 0, i: 0, lean: true }, 0.003, 0.1, 0.5).i > 0, 'learns at 3 ms');
   assert.equal(S.seamServo({ off: 0, i: 0, lean: true }, 0.02, 0.1, 0.5).i, 0, 'not from a 20 ms knock (it overshot each knock by ~2.5 ms)');

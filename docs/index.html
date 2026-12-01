@@ -22669,10 +22669,15 @@ function seamTake(errSec, f, aligns, opts){
               and learning it overshot each knock by ~2.5 ms — and is frozen
               inside the deadband, at the cap, during the take (opts.pull)
               and on held rates (opts.frozen).
+     starved  opts.every, the longest recent gap between steps: past 0.1 s
+              the law plans with the pace the writes can deliver (a per-write
+              cap once a gap) and a reserve as long as the gap — at a second
+              a frame a lean planned at 22 cents/s took four times as long to
+              land, and B ran 15 ms past its bar on the way.
    state { off, i, lean } → the same, next. err in B's seconds, positive = B
    behind (NaN: no read to steer by — the integrator's trim alone); dt the
    step's time (clamped to 0.25 s); gainB B's linear gain; opts.pull the
-   take's pull (B unheard), opts.frozen. */
+   take's pull (B unheard), opts.frozen, opts.every. */
 const SEAM_SERVO = {
   quiet: { cap: 0.15, slew: 600, step: 40 },
   low: { cap: 0.015, slew: 28, step: 8 },
@@ -22686,12 +22691,15 @@ function seamServoLevel(gainB){
 }
 function seamServo(state, err, dt, gainB, opts){
   const S = SEAM_SERVO, st = state || {}, o = opts || {};
-  const L = seamServoLevel(gainB), N = L === S.quiet ? S.low : S.heard, Q = L === S.heard ? S.low : S.quiet;
+  const L = seamServoLevel(gainB), N = L === S.quiet ? S.low : S.heard;
   const h = Math.max(0, Math.min(S.dtMax, isFinite(dt) ? dt : 0));
   const off0 = isFinite(st.off) ? st.off : 0;
   let i = isFinite(st.i) ? st.i : 0, lean = !!st.lean, target;
-  const sN = N.slew * SEAM_CENT;
-  const law = e => sN * (Math.sqrt(S.reserve * S.reserve + 2 * e / sN) - S.reserve);
+  // the pace the steps can actually deliver: under a starved main thread a write comes once per `every`
+  // seconds and moves at most N.step, and a stall is as long as the gaps are — so the reserve grows with them
+  const every = isFinite(o.every) && o.every > 0 ? o.every : 0, R = Math.max(S.reserve, every);
+  const sN = Math.min(N.slew, N.step / Math.max(0.1, every)) * SEAM_CENT;
+  const law = e => sN * (Math.sqrt(R * R + 2 * e / sN) - R);
   if (o.pull != null && isFinite(o.pull)){
     // the take: its pull, as far as the law lets it lean
     target = Math.sign(o.pull) * Math.min(Math.abs(o.pull), isFinite(err) ? law(Math.abs(err)) : 0, L.cap);
@@ -22710,8 +22718,9 @@ function seamServo(state, err, dt, gainB, opts){
   i = Math.max(-L.cap, Math.min(L.cap, i));
   let off = off0;
   if (Math.abs(off) > L.cap){
-    // a lean beyond this level's cap comes off toward it at the quieter level's pace
-    const q = Math.min(Q.slew * SEAM_CENT * h, Q.step * SEAM_CENT);
+    // a lean beyond this level's cap comes off toward it at the quieter level's pace — beyond the
+    // −24..−18 dB cap (a take's lean that met a level it skipped: a stall, a hand) at the take's own
+    const Q = Math.abs(off) > S.low.cap ? S.quiet : S.low, q = Math.min(Q.slew * SEAM_CENT * h, Q.step * SEAM_CENT);
     off = Math.sign(off) * Math.max(L.cap, Math.abs(off) - q);
   } else {
     const step = Math.min(L.slew * SEAM_CENT * h, L.step * SEAM_CENT);
@@ -26535,7 +26544,7 @@ const MIXER = {
     this._latched = false; this._aligns = 0; this._justSought = false; this._bT = -1; this._errs = [];
     this._bRead = -1; this._rolling = false; this._pull = 0; this._lastSampleAt = 0; this._dtEst = 0;
     this._rescued = false; this._firedAt = performance.now();   // (_barTrue: a booth hand after this moment owns the phase)
-    this._svLean = false; this._svAt = 0;              // the servo starts from rest (trim, trimI above)
+    this._svLean = false; this._svAt = 0; this._svEvery = 0;   // the servo starts from rest (trim, trimI above)
     // the on-air record's own pitch (a hand's SYNC it was committed with): the
     // seam starts there and glides home (seamPitchCarry) — never snapped to 1×
     this._pA = (typeof DECKS !== 'undefined') ? DECKS.pitch(AE.active) : 1;
@@ -27239,6 +27248,7 @@ const MIXER = {
   _servoStep(f){
     const now = performance.now() / 1000, dt = this._svAt ? now - this._svAt : 0;
     this._svAt = now;
+    if (dt > 0) this._svEvery = Math.max(Math.min(2, dt), (this._svEvery || 0) * Math.exp(-dt / 2));   // the longest recent gap, decaying over ~2 s
     const errs = this._errs || [], ts = (this._errTs || []).slice(-errs.length);
     let err = NaN;
     if (errs.length && ts.length === errs.length && now - ts[ts.length - 1] < 0.5){
@@ -27247,7 +27257,7 @@ const MIXER = {
     }
     const gainB = this.phase === 'manual' ? xfaderGains(DECKS.fader.x, DECKS.fader.curve)[AE.active] : equalPowerXfade(f).b;
     const r = seamServo({ off: this.trim, i: this.trimI, lean: this._svLean }, err, dt, gainB,
-      { pull: this._latched ? null : (this._pull || 0), frozen: ratesHeld() });
+      { pull: this._latched ? null : (this._pull || 0), frozen: ratesHeld(), every: this._svEvery });
     this.trim = r.off; this.trimI = r.i; this._svLean = r.lean;
     if (this._latched && isFinite(err)) window.__mixPhaseErrMs = Math.abs(err) * 1000;   // acceptance probe
   },
