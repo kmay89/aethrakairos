@@ -45,6 +45,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import unicodedata
 import urllib.request
 from pathlib import Path
@@ -74,6 +75,11 @@ DNA_ROOT = Path("dna")
 # ceiling the doctor failed the shipped catalog, and publish.sh (set -e)
 # stopped at its step 3 with docs/catalog.json rewritten but uncommitted.
 CATALOG_BUDGET_GZ = 1792 * 1024
+# A cache upgrade is a long run (a v3 cache is ~76 min of refresh_v4 and mix
+# re-tracks for 267 records): while entries change, the cache is written at
+# most this often, so a run that dies resumes where it was instead of
+# starting over.
+CACHE_CHECKPOINT_S = 20.0
 
 
 # ---------------------------------------------------------------- helpers
@@ -226,22 +232,42 @@ def id3_parse(path):
 # ---------------------------------------------------------------- feature cache
 
 def load_cache():
+    """The raw-feature cache. A v3 cache keeps its entries: they lack only
+    v4's instrumentation, and each entry carries its own "v", so
+    raw_features_for upgrades them one at a time (ftmod.refresh_v4) rather
+    than re-extracting the whole catalog. Anything older starts empty."""
     if CACHE_PATH.exists():
         try:
             c = json.loads(CACHE_PATH.read_text())
-            if c.get("v") == ftmod.FEATURES_VERSION:
+            if c.get("v") in (3, ftmod.FEATURES_VERSION) and isinstance(c.get("by_sha"), dict):
+                c["v"] = ftmod.FEATURES_VERSION     # entries say what they hold
                 return c
         except json.JSONDecodeError:
             pass
     return {"v": ftmod.FEATURES_VERSION, "by_sha": {}}
 
 
+def save_cache(cache):
+    """Atomically (temp file, then rename): a run killed mid-write must not
+    leave a torn cache that the next run reads as empty."""
+    tmp = CACHE_PATH.with_name(CACHE_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(cache, indent=0) + "\n")
+    os.replace(tmp, CACHE_PATH)
+
+
 def raw_features_for(sha, path, cache, wizard_features=None):
     """Wizard report → cache → features.py, in that order. Cached raws win.
     Entries cached before the mix engine existed are upgraded in place —
-    one extra decode adds the mix block without recomputing loudness."""
+    one extra decode adds the mix block without recomputing loudness — and
+    so are v3 entries (refresh_v4: the instrumentation, plus the meter when
+    stale), never a full extract."""
     hit = cache["by_sha"].get(sha)
     if hit:
+        if hit.get("v") != ftmod.FEATURES_VERSION:
+            # a v3 entry lacks only the instrumentation: added (and the meter
+            # re-run when stale) without a full extract, then stamped v4 —
+            # the stamp is what lets a killed upgrade resume
+            hit = cache["by_sha"][sha] = ftmod.refresh_v4(path, hit)
         mix = hit.get("mix")
         if not isinstance(mix, dict) or mix.get("v") != ftmod.MIX_VERSION:
             hit["mix"] = ftmod.extract_mix_file(path)
@@ -505,6 +531,7 @@ def build(args):
     sweep_orphans(prior_cat)
     prior = existing_by_sha(prior_cat)
     cache = load_cache()
+    last_save, unsaved = time.monotonic(), False
     mixfix = load_mixfix()
     force_notes = {}
     on_clone = "both" if args.force else args.on_clone
@@ -662,8 +689,16 @@ def build(args):
                 adds += 1
                 print(f"  + add: {tag}/{filename}")
 
+            before = cache["by_sha"].get(sha)
+            before = json.dumps(before, sort_keys=True) if before is not None else None
             raw, cached = raw_features_for(sha, AUDIO_ROOT / tag / filename,
                                            cache, wizard_feats.get(sha))
+            # checkpoint: a long upgrade that dies keeps what it measured
+            if json.dumps(raw, sort_keys=True) != before:
+                unsaved = True
+            if unsaved and time.monotonic() - last_save >= CACHE_CHECKPOINT_S:
+                save_cache(cache)
+                last_save, unsaved = time.monotonic(), False
             mix = dict(raw.get("mix") or {"v": ftmod.MIX_VERSION, "mixable": 0.0})
             delta = mixfix["grids"].get(sha)
             if delta is not None and "grid" in mix:
@@ -796,7 +831,7 @@ def build(args):
         catalog["mixfix"] = {"pairs": mixfix["pairs"]}
     CATALOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     CATALOG_PATH.write_text(json.dumps(catalog, indent=1, ensure_ascii=False) + "\n")
-    CACHE_PATH.write_text(json.dumps(cache, indent=0) + "\n")
+    save_cache(cache)
 
     # refresh the fingerprint index so the next run gates against everything
     fpmod.build_index(AUDIO_ROOT, DNA_ROOT, verbose=False)

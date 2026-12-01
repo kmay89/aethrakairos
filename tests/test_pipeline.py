@@ -802,6 +802,92 @@ class TestCatalogMix(TmpRepo):
         self.assertEqual(tr["gain"], ft.track_gain(raw["lufs"], raw["peak"]))
         self.assertEqual(tr["gain"], tr0["gain"], "the same record meters the same")
 
+    def to_v3(self):
+        """The shipped cache's shape: a v3 file whose entries lack the
+        instrumentation, were metered by the old meter and carry a v2 mix."""
+        cache = json.loads(Path("features-cache.json").read_text())
+        cache["v"] = 3
+        for r in cache["by_sha"].values():
+            r["v"] = 3
+            for k in ("instr", "lv", "peak"):
+                r.pop(k, None)
+            r["mix"]["v"] = 2
+        Path("features-cache.json").write_text(json.dumps(cache, indent=0) + "\n")
+        return cache
+
+    def test_a_v3_cache_upgrades_without_a_full_extract(self):
+        self.masters({"A": {"01-x.mp3": synth_beat_track(124.0), "02-y.mp3": 42}})
+        self.build()
+        want = {tr["sha256"]: tr for _, tr in self.flat()}
+        v3 = self.to_v3()
+
+        def refuse(p):
+            raise AssertionError(f"full extract of {p}")
+        orig = ft.extract
+        ft.extract = refuse
+        try:
+            self.assertEqual(self.build(), 0)
+        finally:
+            ft.extract = orig
+        cache = json.loads(Path("features-cache.json").read_text())
+        self.assertEqual(cache["v"], ft.FEATURES_VERSION, "written back as v4")
+        for sha, r in cache["by_sha"].items():
+            self.assertEqual((r["v"], r["lv"], r["mix"]["v"]),
+                             (ft.FEATURES_VERSION, ft.LOUDNESS_VERSION, ft.MIX_VERSION))
+            for k in ("duration", "centroid", "entropy", "onset_rate", "bpm", "env"):
+                self.assertEqual(r[k], v3["by_sha"][sha][k], f"{k} kept as cached")
+        for _, tr in self.flat():
+            w = want[tr["sha256"]]
+            self.assertEqual(tr["features"], w["features"], "instr and texture come back")
+            self.assertEqual(tr["gain"], w["gain"])
+
+    def test_refresh_v4_matches_a_fresh_extract(self):
+        for name, x in (("a.wav", synth_beat_track(124.0)), ("b.wav", synth_track(42))):
+            write_wav(name, x)
+            full = ft.extract(name)
+            old = {k: v for k, v in full.items() if k not in ("instr", "lv", "peak")}
+            old.update(v=3, lufs=-30.0, dynamics=1.0)
+            up = ft.refresh_v4(name, old)
+            self.assertEqual(up, full, f"{name}: instr and the meter, bit for bit")
+            # an entry whose meter is current is not decoded for the meter again
+            cur = dict(full, v=3)
+            cur.pop("instr")
+            orig = ft.decode_audio
+            ft.decode_audio = lambda *a, **k: (_ for _ in ()).throw(AssertionError("meter decode"))
+            try:
+                self.assertEqual(ft.refresh_v4(name, cur), full)
+            finally:
+                ft.decode_audio = orig
+
+    def test_a_killed_upgrade_resumes(self):
+        self.masters({"A": {"01-x.mp3": synth_beat_track(124.0), "02-y.mp3": 42}})
+        self.build()
+        self.to_v3()
+        calls = []
+        orig, ck = ft.refresh_v4, mc.CACHE_CHECKPOINT_S
+
+        def dies_on_the_second(p, raw):
+            calls.append(p)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return orig(p, raw)
+        mc.CACHE_CHECKPOINT_S = 0.0
+        ft.refresh_v4 = dies_on_the_second
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.build()
+            cache = json.loads(Path("features-cache.json").read_text())
+            self.assertEqual(sorted(r["v"] for r in cache["by_sha"].values()), [3, 4],
+                             "the first record's upgrade was checkpointed")
+            calls.clear()
+            ft.refresh_v4 = lambda p, raw: calls.append(p) or orig(p, raw)
+            self.assertEqual(self.build(), 0)
+        finally:
+            ft.refresh_v4, mc.CACHE_CHECKPOINT_S = orig, ck
+        self.assertEqual(len(calls), 1, "the resumed run upgrades only what was left")
+        cache = json.loads(Path("features-cache.json").read_text())
+        self.assertTrue(all(r["v"] == ft.FEATURES_VERSION for r in cache["by_sha"].values()))
+
     def test_the_gain_in_the_catalog_is_the_law(self):
         self.masters({"A": {"01-x.mp3": synth_beat_track(124.0)}})
         self.build()
