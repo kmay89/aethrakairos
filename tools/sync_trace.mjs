@@ -18,6 +18,12 @@
 //   FAST=1    stub the WebGL draw — a stand-in for a real GPU (the software
 //             renderer here spends ~100 ms a frame; a Mac a few)
 //   NOSEEK=1  forbid the take's seeks, to see what tempo alone does
+//
+// GATES, per run (a failing run exits 1):
+//   B's rate never swings more than 3 cents in any 100 ms once B is above
+//   −24 dB (the servo glides; the old once-a-beat trim stepped 15-42 cents)
+//   no pull standing once the take has latched
+//   the true flam: mean under 3 ms, worst under 8 ms, through the audible blend
 import { chromium } from 'playwright';
 import { createServer } from 'http';
 import { readFileSync, existsSync, statSync } from 'fs';
@@ -48,6 +54,7 @@ const browser = await chromium.launch({
     '--host-resolver-rules=MAP fonts.googleapis.com 127.0.0.1, MAP fonts.gstatic.com 127.0.0.1, MAP cdnjs.cloudflare.com 127.0.0.1'],
 });
 const all = [];
+let failed = 0;
 for (let run = 0; run < RUNS; run++){
   const page = await (await browser.newContext()).newPage();
   page.on('pageerror', e => console.log('  [pageerror]', e.message.split('\n')[0]));
@@ -57,8 +64,8 @@ for (let run = 0; run < RUNS; run++){
   // frame, a Mac a few; stubbing the draw leaves every music-side path running
   if (process.env.FAST) await page.evaluate(() => { renderer.render = () => {}; });
   if (process.env.NOSEEK) await page.evaluate(() => {
-    const orig = window.seamPhaseTrim;
-    window.seamPhaseTrim = (e, ti, f, o) => orig(e, ti, f, Object.assign({}, o, { hardErr: 99 }));
+    const orig = window.seamTake;                                  // the take's seek threshold out of reach
+    window.seamTake = (e, f, a, o) => orig(e, f, a, Object.assign({}, o, { seekAbove: 99 }));
   });
   await page.evaluate(() => {
     const byTitle = new Map(allTracks().map(t => [t.title, t]));
@@ -110,14 +117,15 @@ for (let run = 0; run < RUNS; run++){
   });
   await page.waitForFunction('MIXER.phase === "running"', null, { timeout: 40000 });
   const trace = await page.evaluate(() => new Promise(res => {
-    const p = MIXER.plan, rows = [];
+    const p = MIXER.plan, rows = [], rates = [];
     window.__pairs = [];
     const raf = () => { if (MIXER.phase !== 'running') return; const od = MIXER.outDeck, nd = AE.decks[AE.active];
       window.__pairs.push([AE.ctx.currentTime, od.a.currentTime, nd.a.currentTime]); requestAnimationFrame(raf); };
     raf();
     const iv = setInterval(() => {
-      if (MIXER.phase !== 'running'){ clearInterval(iv); res({ plan: { beats: p.beats, bpmA: p.bpmA, bpmB: p.bpmB }, rows }); return; }
+      if (MIXER.phase !== 'running'){ clearInterval(iv); res({ plan: { beats: p.beats, bpmA: p.bpmA, bpmB: p.bpmB }, rows, rates }); return; }
       const od = MIXER.outDeck, nd = AE.decks[AE.active];
+      rates.push([AE.ctx.currentTime, MIXER.lastF, nd.a.playbackRate, MIXER._latched ? (MIXER._pull || 0) : null]);
       const errs = [];
       for (let k = 0; k < 40; k++){
         const tA = od.a.currentTime, tB = nd.a.currentTime;
@@ -168,8 +176,22 @@ for (let run = 0; run < RUNS; run++){
   const worst = Math.max(...audible.map(r => Math.abs(r.ref)));
   const mean = audible.reduce((s, r) => s + Math.abs(r.ref), 0) / Math.max(1, audible.length);
   console.log(`  → audible stretch: mean |err| ${mean.toFixed(1)} ms · worst ${worst.toFixed(1)} ms`);
-  all.push({ mean, worst });
+  // B's rate, 20 ms apart: the largest swing inside any 100 ms once B is above −24 dB (f 0.04)
+  const RT = trace.rates.filter(r => r[1] >= 0.0402);
+  let swing = 0;
+  for (let i = 0; i < RT.length; i++) for (let j = i + 1; j < RT.length && RT[j][0] - RT[i][0] <= 0.1; j++)
+    swing = Math.max(swing, Math.abs(1200 * Math.log2(RT[j][2] / RT[i][2])));
+  const pullLeft = Math.max(0, ...trace.rates.filter(r => r[3] != null).map(r => Math.abs(r[3])));
+  const tMean = aud.length ? aud.reduce((s, r) => s + Math.abs(r.ms), 0) / aud.length : NaN, tWorst = aud.length ? Math.max(...aud.map(r => Math.abs(r.ms))) : NaN;
+  const gate = (name, ok, d) => { if (!ok) failed++; console.log((ok ? '  ok   ' : '  FAIL ') + name + '  · ' + d); };
+  gate('B\'s rate glides: under 3 cents in any 100 ms above −24 dB', swing <= 3, swing.toFixed(2) + ' cents');
+  gate('no pull standing after the latch', pullLeft === 0, (pullLeft * 100).toFixed(2) + ' %');
+  gate('true flam: mean under 3 ms, worst under 8 ms', tMean < 3 && tWorst < 8, `${tMean.toFixed(1)} / ${tWorst.toFixed(1)} ms`);
+  all.push({ mean, worst, swing, tMean, tWorst });
   await page.close();
 }
-console.log(`\nALL: mean ${(all.reduce((s, r) => s + r.mean, 0) / all.length).toFixed(1)} ms · worst ${Math.max(...all.map(r => r.worst)).toFixed(1)} ms`);
+console.log(`\nALL: mean ${(all.reduce((s, r) => s + r.mean, 0) / all.length).toFixed(1)} ms · worst ${Math.max(...all.map(r => r.worst)).toFixed(1)} ms`
+  + ` · true flam mean ${(all.reduce((s, r) => s + r.tMean, 0) / all.length).toFixed(1)} ms, worst ${Math.max(...all.map(r => r.tWorst)).toFixed(1)} ms`
+  + ` · B's rate swing ${Math.max(...all.map(r => r.swing)).toFixed(2)} cents / 100 ms · ${failed ? failed + ' gate(s) FAILED' : 'gates ok'}`);
 await browser.close(); server.close();
+process.exit(failed ? 1 : 0);
