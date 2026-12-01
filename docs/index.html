@@ -1270,14 +1270,14 @@ body.zen #loneRing{opacity:0}
   box-shadow:0 18px 50px rgba(0,0,0,.5);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);
   opacity:0;transition:opacity .35s ease,transform .35s ease;
 }
-#updateCard.in,#skinCard.in,#askCard.in{display:flex;opacity:1;transform:translateX(-50%) translateY(0)}
+#updateCard.in,#skinCard.in,#askCard.in,#resumeCard.in{display:flex;opacity:1;transform:translateX(-50%) translateY(0)}
 /* ============ ASK — the app's own prompt/confirm ============
    The native shell's webview implements no JavaScript dialogs at all (wry's
    WKUIDelegate has a file panel and a media-capture grant and nothing else), so
    window.prompt() returned null instantly and WebKit still counted a dialog as
    open — which is how "Catalog" opened nothing and took the audio down with it.
    The room asks in its own voice now, on every platform. */
-#askCard{
+#askCard,#resumeCard{
   position:fixed;left:50%;transform:translateX(-50%) translateY(16px);
   top:calc(56px + env(safe-area-inset-top));z-index:80;
   display:none;flex-direction:column;gap:10px;
@@ -1286,7 +1286,7 @@ body.zen #loneRing{opacity:0}
   box-shadow:0 18px 50px rgba(0,0,0,.5);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);
   opacity:0;transition:opacity .3s ease,transform .3s ease;
 }
-#askCard .ask-body{font-size:12px;line-height:1.55;color:var(--ink);white-space:pre-line}
+#askCard .ask-body,#resumeCard .ask-body{font-size:12px;line-height:1.55;color:var(--ink);white-space:pre-line}
 #askCard input{
   width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;
   border:1px solid var(--line-soft);background:var(--glass);color:var(--ink);
@@ -4697,6 +4697,18 @@ body.booth-open .trk .ld{display:inline-block}
   </div>
 </div>
 
+<!-- a restart the browser chose: the set is laid out paused, and one tap brings it back (RESUME) -->
+<div id="resumeCard" role="dialog" aria-labelledby="resumeTitle" aria-describedby="resumeTxt">
+  <div class="bp-t"><b id="resumeTitle">Resume set</b></div>
+  <div class="ask-body" id="resumeTxt"></div>
+  <div class="bp-row">
+    <button class="bp-later" id="resumeLater" type="button">Later</button>
+    <span class="spring"></span>
+    <button class="bp-later" id="resumeAir" type="button">Resume the record on air</button>
+    <button class="bp-go" id="resumeSet" type="button">Resume set</button>
+  </div>
+</div>
+
 <div id="toasts" aria-live="polite"></div>
 <div id="breakPrompt" role="dialog" aria-label="Take a mindful break">
   <div class="bp-t">You've been in the flow a while. Want a <b>mindful break</b>? Echoes of Play is a quiet room to breathe, reflect, and journal — the music will be right here when you're back.</div>
@@ -7166,11 +7178,86 @@ function lessonDue(o){
 function restartVerdict(o){
   const s = o || {};
   if (s.updatedFrom) return null;                    // our own swap coming back — not a restart
+  /* NOT EVERY PAGE THAT FINDS A MARK WAS RESTARTED. A stage screen runs no set,
+     and a corner window is a frame sharing the booth's sessionStorage — every
+     one of them booted believing the browser had restarted it, and the count
+     climbed with each screen lit. A duplicated tab (or a window.open copy)
+     inherits a COPY of the mark from a booth that is still alive: a mark whose
+     owner still holds its lock is a copy, not a kill. */
+  if (s.role === 'screen' || s.isFrame || s.ownerAlive) return null;
   const a = s.alive;
   if (!a || typeof a !== 'object') return null;
   const at = Number(a.t), now = Number(s.now);
   const ageMs = (Number.isFinite(at) && Number.isFinite(now)) ? Math.max(0, now - at) : NaN;
   return { reason: 'browser', ageMs, build: String(a.b || ''), cur: String(a.cur || ''), playing: !!a.playing };
+}
+// the recent restarts, oldest first and capped: what the restore's loop guard reads
+const RESTART_KEEP = 8;
+function restartTimes(prev, now){
+  const list = (Array.isArray(prev) ? prev : []).map(x => x == null ? NaN : Number(x)).filter(Number.isFinite);
+  if (Number.isFinite(Number(now))) list.push(Number(now));
+  return list.slice(-RESTART_KEEP);
+}
+/* WHAT A RESTART GIVES BACK. The booth's snapshot (BOOTH.snapshot, v2) read into
+   the plan the restore lays out — pure, so every rule is tested:
+   - boot always seats the record on air on deck A, so a set with B on air is
+     MIRRORED onto A: the decks swap, the handle's x and the focus with them;
+   - a seam in flight (the mixer running, or a hand riding it) is not revived —
+     nothing would be behind its curves, and eject() and the rest refuse while
+     it runs: it settles to the LOUDER record on air, the handle home;
+   - the other deck comes back only as a HAND's record — its place, its cue,
+     its pitch and SYNC (an explicit flag; DECKS.carry infers it from the
+     ratio, which is wrong both ways). The mixer's own armed next is the
+     mixer's: it arms again by itself. An armed mixer is not a seam: a hand's
+     record it was merely armed against keeps everything;
+   - a roll is a gesture, not a state: never brought back. A held loop is, and
+     the record on air is laid INSIDE it — the heard place folded onto the
+     loop, not a playhead that ran on muted past its out-point;
+   - THE LOOP GUARD: a second restart inside ten minutes is a page the browser
+     keeps killing, and rebuilding the whole booth would be the next kill. The
+     record on air comes back, and nothing heavy with it;
+   - a snapshot older than six hours is a different evening: none.
+   Returns null, or { air, idle, fader, focus, fx, loop, stage, open, light, mirrored, more }. */
+const LIVE_MAX_AGE_MS = 6 * 3600 * 1000;
+const LIVE_LOOP_GUARD_MS = 10 * 60 * 1000;
+function liveRestorePlan(o){
+  const s = o || {}, b = s.booth;
+  if (!b || typeof b !== 'object' || b.v !== 2 || !Array.isArray(b.decks) || b.decks.length !== 2) return null;
+  const now = Number(s.now), ts = Number(b.ts);
+  if (Number.isFinite(now) && Number.isFinite(ts) && now - ts > LIVE_MAX_AGE_MS) return null;
+  const num = (v, d) => (v != null && Number.isFinite(Number(v))) ? Number(v) : d;
+  const recent = (Array.isArray(s.restarts) ? s.restarts : []).map(Number)
+    .filter(t => Number.isFinite(t) && Number.isFinite(now) && now - t >= 0 && now - t < LIVE_LOOP_GUARD_MS).length;
+  const light = recent >= 2;
+  const seam = b.phase === 'running' || b.phase === 'manual';
+  const curve = b.fader && b.fader.curve === 'cut' ? 'cut' : 'power';
+  const x0 = Math.min(1, Math.max(0, num(b.fader && b.fader.x, 0)));
+  const D = b.decks.map(d => (d && typeof d === 'object') ? d : {});
+  const air = seam ? (x0 > 0.5 ? 1 : 0) : (b.air === 1 ? 1 : 0);
+  const A = D[air], I = D[1 - air];
+  if (!A.key) return null;
+  const deck = d => ({ key: String(d.key), pos: Math.max(0, num(d.pos, 0)), cue: Math.max(0, num(d.cue, 0)),
+    pitch: num(d.pitch, 1) > 0 ? num(d.pitch, 1) : 1, synced: !!d.synced, rolling: !!d.rolling });
+  const flip = v => air === 1 ? 1 - v : v;
+  const plan = { light, mirrored: air === 1, air: deck(A), idle: null };
+  if (!seam && !light && I.key && I.owner === 'hand') plan.idle = deck(I);
+  plan.fader = { x: (seam || light || !plan.idle) ? 0 : flip(x0), curve };
+  const f = b.focus === 0 || b.focus === 1 ? flip(b.focus) : -1;
+  plan.focus = f === 1 && !plan.idle ? -1 : f;
+  const fx = (b.fx && typeof b.fx === 'object') ? b.fx : {};
+  const eq = fx.eq || {}, fxX = Array.isArray(fx.filterX) ? fx.filterX : [0, 0];
+  plan.fx = { unit: light ? '' : String(fx.unit || ''), amt: Object.assign({}, fx.amt), mix: Object.assign({}, fx.mix),
+    auto: fx.auto !== false, eq: { lo: num(eq.lo, 0), mid: num(eq.mid, 0), hi: num(eq.hi, 0) },
+    filterX: light ? [0, 0] : [num(fxX[air], 0), num(fxX[1 - air], 0)], room: fx.room === 'hall' ? 'hall' : 'room', pingpong: fx.pingpong !== false };
+  const L = b.loop;
+  plan.loop = (!light && !seam && L && !L.roll && num(L.beats, 0) > 0 && num(L.len, 0) > 0 && Number.isFinite(Number(L.start)))
+    ? { start: Math.max(0, Number(L.start)), len: Number(L.len), beats: Number(L.beats) } : null;
+  if (plan.loop && plan.air.pos >= plan.loop.start)
+    plan.air.pos = plan.loop.start + ((plan.air.pos - plan.loop.start) % plan.loop.len);
+  plan.stage = (!light && b.stage && b.stage.on) ? { n: Math.max(1, Math.min(8, Math.floor(num(b.stage.n, 1)) || 1)), pip: !!b.stage.pip } : null;
+  plan.open = !light && !!b.open;
+  plan.more = !!(plan.idle || plan.open || plan.loop || plan.stage || plan.fx.unit);
+  return plan;
 }
 /* SHOULD THIS OFFER STAND? The rule that was missing, and the reason a card could
    reappear forever: A DIFFERENCE IS NOT A NEWER BUILD. But the converse trap is
@@ -12427,7 +12514,7 @@ const DECKS = {
   /* ---- what survives a reload ----------------------------------------- */
   snapshot(){
     // a hand's record waiting for the decks to wake (an iPhone's booth, asleep) is still the hand's
-    if (this._pendingIdle) return { fader: { curve: this.fader.curve }, idle: this._pendingIdle.idle || null };
+    if (this._pendingIdle && this._pendingFresh()) return { fader: { curve: this.fader.curve }, idle: this._pendingIdle.idle || null };
     const i = this.idle(), s = this.slots[i];
     const t = AE.decks && s.owner === 'hand' ? this.track(i) : null;
     return { fader: { curve: this.fader.curve },
@@ -12442,17 +12529,33 @@ const DECKS = {
      snapshot as the note it is. */
   restore(o){
     if (!o) return;
+    /* A KEPT RECORD BELONGS BESIDE THE RECORD IT WAS KEPT WITH. On an iPhone the
+       hand's record waits for the decks to wake; replayed on a take after the
+       record on air had changed, it laid a stale handle, focus and idle record
+       beside a song it never met. So it carries the record it was kept beside,
+       and is let go once that is no longer the one on air. */
+    if (o.air && o.air !== trackKey(player.tracks[player.cur])) return;
     if (o.fader && o.fader.curve) this.setCurve(o.fader.curve);
     const r = o.idle;
     /* where the route takes the decks into the graph only when the booth wakes
        them (an iPhone), a hand's record is kept for that moment rather than
-       dropped: DECKROUTE replays it once both decks are live */
-    if (r && !AE.graphLive && IOS_GRAPH){ this._pendingIdle = { idle: r }; return; }
+       dropped: DECKROUTE replays it once both decks are live — the WHOLE record,
+       so its place, pitch, SYNC, the handle and the focus come back with it */
+    if (r && !AE.graphLive && IOS_GRAPH){ this._pendingIdle = Object.assign({}, o, { air: trackKey(player.tracks[player.cur]) }); return; }
     if (!r || !AE.graphLive || !AE.decks) return;
     const t = player.tracks.find(x => trackKey(x) === r.key);
     if (!t) return;
-    this.load(this.idle(), t, { at: r.cue, by: 'restore' });
+    const slot = this.idle();
+    // where it STOOD (a restart brings back a record mid-blend), its cue apart from that
+    if (!this.load(slot, t, { at: r.pos != null ? r.pos : r.cue, by: 'restore' })) return;
+    const s = this.slots[slot];
+    if (r.cue != null && isFinite(r.cue)) s.cue = r.cue;
+    if (r.pitch > 0 && r.pitch !== 1){ s.pitch = r.pitch; s.synced = !!r.synced; SPEED.apply(); }
+    else if (r.synced) s.synced = true;
+    if (o.focus === 0 || o.focus === 1) this.focus = o.focus;
+    if (o.fader && o.fader.x != null && isFinite(o.fader.x)) this.setFader(o.fader.x, 'restore');
   },
+  _pendingFresh(){ const p = this._pendingIdle; return !!p && (!p.air || p.air === trackKey(player.tracks[player.cur])); },
 };
 // the probes read the pair: which slot is on air, what each holds, where the handle is
 window.__mb8Decks = () => ({
@@ -13840,6 +13943,7 @@ const player = {
     } else if (i < this.cur) this.cur--;
     // blob-URL guard: removing streamed tracks must never revoke catalog URLs
     if (track.url && track.url.startsWith('blob:')) URL.revokeObjectURL(track.url);
+    if (!this.tracks.length) PERSIST.emptied = true;   // the last row went by hand
     this.renderList(); this.refreshTitle(); updatePlayIcon(); PERSIST.poke();
   },
   clear(){
@@ -13848,6 +13952,7 @@ const player = {
     if (AE.decks) AE.decks.forEach(d => { d.a.pause(); d.a.src = ''; });
     this.tracks.forEach(t => { if (t.url && t.url.startsWith('blob:')) URL.revokeObjectURL(t.url); });
     this.tracks = []; this.demoTrack = null; this.history = [];
+    PERSIST.emptied = true;              // the listener's own empty queue is the one to keep
     this.quantum.on = false;
     this.stopAll();
     this.renderList();
@@ -14414,6 +14519,15 @@ const DB = {
     return new Promise((res, rej) => {
       const tx = this._db.transaction(store, mode);
       const out = fn(tx.objectStore(store));
+      /* COMMIT NOW, NOT WHEN THE TASK ENDS. A transaction auto-commits only once
+         the task that opened it is over — and the pagehide save runs in the very
+         last task a page gets: the document is torn down first, the put is
+         aborted with it, and every reload restored a position three seconds old
+         (measured 0 of 5 landed; with commit() 5 of 5, within 0.05 s). Every
+         caller here issues exactly one request, synchronously inside fn, so
+         nothing can be queued after the commit. An engine without commit() keeps
+         the old auto-commit; one that throws (already committing) costs nothing. */
+      if (typeof tx.commit === 'function'){ try { tx.commit(); } catch (e){} }
       tx.oncomplete = () => res(out && out.result !== undefined ? out.result : undefined);
       tx.onerror = () => rej(tx.error);
     });
@@ -14533,8 +14647,13 @@ const ACTIVITY = {
   },
   // one write per few seconds however chatty the app gets: a log that costs a
   // transaction per played track would be a worse citizen than no log at all
+  /* A STAGE SCREEN KEEPS ITS LINES TO ITSELF. Its log and the booth's are one
+     IndexedDB key on one origin, and a screen (a TV window, a corner window)
+     writing its own list over the booth's ate the booth's record — "Opened",
+     once per screen, where the booth's last hour had been. */
+  _keeps(){ try { return stageRole(location.search).role !== 'screen'; } catch (e){ return true; } },
   _queueSave(){
-    if (this._pending) return;
+    if (this._pending || !this._keeps()) return;
     this._pending = true;
     clearTimeout(this._saveT);
     this._saveT = setTimeout(() => {
@@ -14563,7 +14682,7 @@ const ACTIVITY = {
   },
   clear(){
     this.list = [];
-    try { DB.kvSet('activity', []).catch(() => {}); } catch (e){}
+    if (this._keeps()) try { DB.kvSet('activity', []).catch(() => {}); } catch (e){}
     this.render();
   },
   _open(){
@@ -14616,19 +14735,30 @@ function trackKey(t){ return t ? (t.sha256 || (t.local ? null : t.url)) : null; 
 /* ---- transport state: written on every change (throttled), restored paused ---- */
 const PERSIST = {
   _t: null, restoring: false,
+  /* NOTHING IS WRITTEN UNTIL BOOT HAS READ WHAT IS THERE. Until the catalog has
+     loaded and restore() has run, player.tracks is empty — so a pagehide or a
+     hide in that window (a pull-to-refresh on a slow boot, a second Cmd-R) saved
+     {queue: []} over the set on disk, and the commit in DB._tx made it land: the
+     next boot found nothing and opened the first-run chooser. `ready` is set
+     only once boot has decided (restore returned, or a ritual, a shared track,
+     the first run, the demo) — never where the catalog failed or the page is a
+     local file: the tracks are empty there and the set on disk is still the
+     listener's. It gates save() itself, so the poke timer, the language
+     change's beforeReload and the update swap's saves are all covered. */
+  ready: false, _had: 0, emptied: false,
   poke(){
     if (this.restoring) return;
+    this.mirror();                       // the session mirror is synchronous: written now, not in 900 ms
     clearTimeout(this._t);
     this._t = setTimeout(() => this.save(), 900);
   },
   snapshot(){
-    const d = activeDeck();
     const cur = player.tracks[player.cur];
     return {
       v: 1, ts: Date.now(),
       queue: player.tracks.map(trackKey).filter(Boolean),
       cur: trackKey(cur),
-      pos: d && isFinite(d.a.currentTime) ? d.a.currentTime : 0,
+      pos: this._pos(),
       playing: !!player.playing,     // whether the set was LIVE — the update swap reads this back
       bag: player._bag.map(id => { const t = player.tracks.find(x => x.id === id); return trackKey(t); }).filter(Boolean),
       shuffle: player.shuffle, repeat: player.repeat,
@@ -14641,12 +14771,62 @@ const PERSIST = {
       mixset: (typeof MIXSET !== 'undefined') ? MIXSET.snapshot() : null,
       journey: CON.lastDeal ? { mode: CON.lastDeal.mode, dials: CON.lastDeal.dials, seed: CON.lastDeal.seed } : null,
       decks: (typeof DECKS !== 'undefined') ? DECKS.snapshot() : null,   // a hand's record on the idle deck, and the handle's law
+      booth: (typeof BOOTH !== 'undefined') ? BOOTH.snapshot() : null,     // both decks, the handle, the rack, the loop, the stage (v2)
     };
   },
-  save(){ if (!this.restoring) DB.kvSet('transport', this.snapshot()).catch(() => {}); },
+  /* WHERE THE RECORD ON AIR IS. A deck still landing a seek reads where it is
+     going; under a held tape loop the element runs on MUTED past the out-point
+     (the looper's whole idea), so its playhead is not what is heard — the
+     loop's place is (waveDeckTime). Saved as the playhead, a held loop came back
+     as music several bars downstream of it. */
+  _pos(){
+    const d = activeDeck();
+    if (!d) return 0;
+    let p = (d._seekPending && isFinite(d._landAt)) ? d._landAt : d.a.currentTime;
+    if (typeof LOOPER !== 'undefined' && LOOPER.on && LOOPER.deck === AE.active && AE.ctx) p = waveDeckTime(p, LOOPER, AE.ctx.currentTime);
+    return isFinite(p) ? p : 0;
+  },
+  /* THE SESSION MIRROR. IndexedDB stays the durable copy, but its write is
+     asynchronous and lands at a page's end only where the engine honours
+     commit() there (WebKit is untested). sessionStorage is written at once,
+     belongs to this tab alone and outlives the tab's own reload — a kill
+     included. So the moving parts (the record on air, its place, the booth;
+     about 2 KB, no queue) are mirrored there four times a second while anything
+     plays or the booth is open — at once a second, a kill could cost two
+     beats — and on every poke, hide and pagehide. Gated exactly like save(): a
+     mirror written before boot has read the set would hand the next boot an
+     empty booth. */
+  mirror(){
+    if (this.restoring || !this.ready) return;
+    try {
+      sessionStorage.setItem('mb8_live', JSON.stringify({ v: 2, ts: Date.now(),
+        cur: trackKey(player.tracks[player.cur]), pos: this._pos(),
+        booth: (typeof BOOTH !== 'undefined') ? BOOTH.snapshot() : null }));
+    } catch (e){}
+  },
+  save(){
+    if (this.restoring || !this.ready) return;
+    const s = this.snapshot();
+    /* …and never an empty queue over a kept one, unless a hand emptied it (the
+       playlist cleared, its last row removed): a backstop for any boot path
+       the gate above has not met. */
+    if (!s.queue.length && this._had > 0 && !this.emptied) return;
+    this._had = s.queue.length; this.emptied = false;
+    DB.kvSet('transport', s).catch(() => {});
+  },
   async restore(){
     const s = await DB.kvGet('transport');
+    if (s && s.queue && s.queue.length) this._had = s.queue.length;
     if (!s || !s.queue || !s.queue.length) return false;
+    /* THE NEWEST WORD ON THE BOOTH. After a restart the browser chose, this
+       tab's own mirror wins whatever its time: IndexedDB is shared by every tab
+       of the origin, and another tab may have written it since. On any other
+       boot, whichever of the two is newer. (The queue is only ever IndexedDB's.) */
+    const verdict = (typeof ALIVE !== 'undefined') ? await ALIVE.ready : null;
+    let live = null;
+    try { live = JSON.parse(sessionStorage.getItem('mb8_live') || 'null'); } catch (e){}
+    const useLive = !!(live && live.v === 2 && live.cur && (verdict || !(Number(s.ts) > Number(live.ts))));
+    const curKey = useLive ? live.cur : s.cur, curPos = useLive ? live.pos : s.pos, booth = useLive ? live.booth : s.booth;
     const byKey = new Map(player.tracks.map(t => [trackKey(t), t]));
     const { kept, dropped } = reconcileQueue(s.queue, byKey);
     if (!kept.length) return false;
@@ -14668,13 +14848,18 @@ const PERSIST = {
     // a running set resumes mid-night: same section, same elapsed, same songs
     // already spent — the wall clock ran on while the tab was gone.
     if (s.mixset && typeof MIXSET !== 'undefined') MIXSET.restore(s.mixset);
-    const curTrack = byKey.get(s.cur);
+    const curTrack = byKey.get(curKey);
     if (curTrack){
       // restored PAUSED at position — iOS needs a gesture to start audio, so
       // the restore renders ready-to-resume: one tap.
       const i = player.tracks.indexOf(curTrack);
-      player.prepare(i, s.pos || 0);
-      if (s.decks && typeof DECKS !== 'undefined') DECKS.restore(s.decks);   // the hand's record comes back beside it, cued
+      // the whole booth, where its snapshot belongs to this record (liveRestorePlan)
+      const plan0 = booth ? liveRestorePlan({ booth, now: Date.now(), restarts: verdict && verdict.times }) : null;
+      const plan = plan0 && plan0.air.key === curKey ? plan0 : null;
+      const resumes = !!(plan && (verdict || booth.held || (window.__mb8SwapReturn && s.playing)));
+      player.prepare(i, plan ? RESUME.layAt(plan, resumes) : (curPos || 0));
+      if (plan) RESUME.lay(plan);
+      else if (s.decks && typeof DECKS !== 'undefined') DECKS.restore(s.decks);   // the hand's record comes back beside it, cued
       /* THE ONE RELOAD THAT MAY RESUME ITSELF. Restore-paused is right for
          every reload the app did not choose — a browser will not let a page
          that just appeared start making sound, and pretending otherwise
@@ -14687,20 +14872,31 @@ const PERSIST = {
          usually does), the update is a one-second blink in the music; where
          it refuses, play() rejects, the optimistic state is put back
          honestly, and the button asks for the one tap it always asked for. */
-      if (window.__mb8SwapReturn && s.playing){
+      /* …through the same plan as a restart, so the booth comes back with it. A
+         swap taken while the Resume card was up (only a tap can do that now: the
+         card holds the gate) saved the card's own plan, and puts the card back. */
+      const held = !!(plan && booth && booth.held);
+      if (window.__mb8SwapReturn && (s.playing || held)){
         window.__mb8SwapReturn = false;
-        setTimeout(() => {
-          player.resume();
+        if (held) RESUME.offer(plan, 'update', booth);
+        else setTimeout(() => {
+          if (plan) RESUME.auto(plan); else player.resume();
           setTimeout(() => {
             const d = activeDeck();
             if (player.playing && d && d.a.paused){
               player.playing = false;
               updatePlayIcon(); player.renderList();
-              toast(T('Updated — tap <b>play</b> to pick the set back up'));
+              if (plan && plan.more) RESUME.offer(plan, 'update', booth);
+              else toast(T('Updated — tap <b>play</b> to pick the set back up'));
             }
           }, 900);
         }, 250);
-      }
+      } else if (plan && verdict && (plan.more || plan.light)) RESUME.offer(plan, 'restart', booth);
+      /* A RELOAD SOMEBODY CHOSE (Cmd-R, a pull, a closed tab reopened) gets the
+         booth back as it was, paused, without the card: they are here, and the
+         play button is the one tap. Only where opening it needs no gesture —
+         an iPhone's booth takes its decks into the graph, which needs one. */
+      else if (plan) RESUME.settle(plan);
     }
     player.renderList();
     syncMixHud();
@@ -14709,6 +14905,214 @@ const PERSIST = {
     return true;
   },
 };
+
+/* ---- RESUME: the booth comes back behind one honest tap ----
+   A restart the browser chose (a phone out of memory, nearly always) used to
+   bring back the record on air and a parked cue, and say "your place was
+   kept" over a booth that came back shut and half empty. The plan
+   (liveRestorePlan) is laid out PAUSED here — both decks at their places, the
+   pitch and SYNC, the handle, the EQ, the rack's settings — and the card asks
+   for the one tap a browser needs before it will make sound. Inside that tap:
+   the record on air, the hand's record, the booth. Once the decks are live
+   (an iPhone's booth takes them into the graph first): the hand's record
+   rolls, SYNC runs again, the two are put back in phase, then the rack, the
+   loop at its own in-point, and the stage last. The lighter "Resume the record
+   on air" is always there — and is all there is under the loop guard. */
+const RESUME = {
+  card: null,                    // { plan, why } while the card is up
+  told: false,                   // the restart has been answered (the card, or a toast that says what was kept)
+  _gen: 0,
+  /* WHERE THE RECORD ON AIR IS LAID. At its heard place — except under a held
+     loop that will be brought back where the deck has a tape (the graph, off
+     iOS): there it is laid a moment BEFORE the loop's in-point, so the tape
+     holds the in-point when the deck plays through it and the loop is cut on
+     the tape at its own in-point, exactly as a hand's press is. Laid inside
+     the loop, the in-point is in a past no fresh tape holds, and only the
+     re-seek loop could take it — whose every wrap waits on a seek, and slid the
+     record a measured 30-40 ms against the hand's record in two laps. The
+     other record is locked to the same relation either way (_lock): what is
+     heard is the loop from its top, after a run-in of a third of a second. */
+  RUNIN: 0.3,
+  layAt(p, resumes){
+    // (asked before prepare() builds the context: off iOS the decks are in the graph, and a deck there has a tape)
+    if (resumes && p.loop && !IS_IOS && typeof AudioWorkletNode !== 'undefined') return Math.max(0, p.loop.start - this.RUNIN);
+    return p.air.pos;
+  },
+  lay(p){
+    const air = AE.active, sa = DECKS.slots[air];
+    if (sa){ sa.pitch = p.air.pitch; sa.synced = p.air.synced; sa.cue = p.air.cue; }
+    DECKS.restore({ fader: p.fader, focus: p.focus, idle: p.idle ? Object.assign({ slot: 1 - air }, p.idle) : null });
+    try { SPEED.apply(); } catch (e){}
+    const fx = p.fx;
+    for (const k in fx.amt) if (k in FX.amt && isFinite(fx.amt[k])) FX.amt[k] = clamp01(+fx.amt[k]);
+    for (const k in fx.mix) if (k in FX.mix && isFinite(fx.mix[k])) FX.mix[k] = clamp01(+fx.mix[k]);
+    FX.room = fx.room; FX.pingpong = fx.pingpong; FX.auto = fx.auto;
+    // the EQ is the mixer's: written wherever there is a rack, live or not (FX.applyEq)
+    FX.eq.lo = fx.eq.lo; FX.eq.mid = fx.eq.mid; FX.eq.hi = fx.eq.hi;
+    try { FX.applyEq(); } catch (e){}
+  },
+  // a reload somebody chose: the booth as it was, paused, no card (see PERSIST.restore)
+  settle(p){
+    if (p.open && !IS_IOS && !BOOTH.open) BOOTH.toggle(true);
+    this._rack(p);
+  },
+  offer(p, why, booth){
+    this._gen++;                       // a restore still waiting on a refused start stands down: the card is the answer now
+    // the card's own snapshot, held: while it is up this is the booth that is saved (BOOTH.snapshot)
+    this.card = { plan: p, why, booth: booth ? Object.assign({}, booth, { held: true }) : null };
+    this.told = true;
+    const c = document.getElementById('resumeCard');
+    if (!c) return;
+    const set = document.getElementById('resumeSet'), air = document.getElementById('resumeAir');
+    document.getElementById('resumeTitle').textContent = T('Resume set');
+    document.getElementById('resumeTxt').textContent = p.light
+      ? T('The browser restarted this page twice in a few minutes, so only the record on air comes back — to spare the memory.')
+      : why === 'update' ? T('Updated — your set is laid out where it was. One tap brings it all back.')
+      : T('The browser restarted this page on its own. Your set is laid out where it was — one tap brings it all back.');
+    set.textContent = T('Resume set'); air.textContent = T('Resume the record on air');
+    document.getElementById('resumeLater').textContent = T('Later');
+    set.hidden = !!p.light || !p.more;
+    c.classList.add('in');
+    try { (set.hidden ? air : set).focus({ preventScroll: true }); } catch (e){}
+  },
+  hide(){ this.card = null; const c = document.getElementById('resumeCard'); if (c) c.classList.remove('in'); },
+  // the card's first button: what Space means while the card is up
+  primary(){ return !!(this.card && !this.card.plan.light && this.card.plan.more); },
+  // an update swap that was live: the same plan, no card — and the card if the browser refuses
+  auto(p){ this.card = { plan: p, why: 'update' }; this.go(true, true); },
+  /* THE TAP. Everything that needs the gesture happens inside it: play() on the
+     record on air, the hand's record started where its element is already in
+     the graph, the booth opened (on an iPhone that is the take of both decks).
+     A booth already open without a gesture (an update swap the browser refused)
+     takes the iPhone's decks here instead. */
+  go(full, quiet){
+    const c = this.card;
+    if (!c) return;
+    const p = full ? c.plan : Object.assign({}, c.plan, { idle: null, open: false, loop: null, stage: null, more: false,
+      fx: Object.assign({}, c.plan.fx, { unit: '', filterX: [0, 0] }) });
+    this.hide();
+    const gen = ++this._gen, air = AE.active, idle = 1 - air;
+    if (!full && DECKS.fader.x !== air) DECKS.setFader(air, 'restore');   // the record on air alone: the handle home
+    player.resume();
+    if (p.idle && p.idle.rolling && AE.graphLive && AE.decks && DECKS.track(idle)) DECKS.play(idle);
+    if (p.open){
+      if (!BOOTH.open) BOOTH.toggle(true);
+      else if (IOS_GRAPH && typeof DECKROUTE !== 'undefined' && DECKROUTE.phase === 'direct') DECKROUTE.take('wake');
+    }
+    this._after(p, gen, quiet);
+  },
+  later(){ this.hide(); },
+  /* AFTER THE TAP, on the decks' own clocks. The record on air is caught the
+     moment it moves, which dates its start (tA) and is when a held loop is
+     latched again — at its saved in-point, before the record can run past
+     the out-point into bars that were never looped. Then, once the graph is
+     live and the hand's record seated: the rest. */
+  _after(p, gen, quiet){
+    const t0 = performance.now();
+    let tA = 0, last = -1;
+    const look = () => {
+      if (gen !== this._gen) return;
+      const A = activeDeck();
+      if (!tA && A && !A.a.paused && !A._seekPending){
+        const ct = A.a.currentTime;
+        if (last >= 0 && ct > last){
+          tA = performance.now() - (ct - p.air.pos) / (A.a.playbackRate || 1) * 1000;
+          if (p.loop && player.playing) FX.setLoop(p.loop.beats, false, true, p.loop.start);
+        }
+        last = ct;
+      }
+      const ix = 1 - AE.active, B = AE.decks && AE.decks[ix];
+      const taking = IOS_GRAPH && BOOTH.open && typeof DECKROUTE !== 'undefined' && DECKROUTE.phase === 'taking';
+      const bWait = !!(p.idle && AE.graphLive && !(B && trackKey(DECKS.track(ix)) === p.idle.key && B.a.readyState >= 2));
+      if ((!tA || taking || bWait) && performance.now() - t0 < 10000){ setTimeout(look, 30); return; }
+      // the record on air never moved (the browser refused the swap-return's play): nothing to build on — the card or PLAY is the answer
+      if (!tA) return;
+      this._finish(p, gen, tA, quiet);
+    };
+    setTimeout(look, 30);
+  },
+  async _finish(p, gen, tA, quiet){
+    const air = AE.active, idle = 1 - air, B = AE.decks && AE.decks[idle];
+    const got = [T('the record on air')];
+    const bOn = !!(p.idle && AE.graphLive && B && trackKey(DECKS.track(idle)) === p.idle.key);
+    if (bOn && p.idle.rolling && B.a.paused) DECKS.play(idle);   // an iPhone's take seated it just now
+    // SYNC runs again, as it was pressed: the ratio from the two records' tempi
+    for (const [slot, d] of [[air, p.air], [idle, bOn ? p.idle : null]]){
+      const s = DECKS.slots[slot];
+      if (!d || !d.synced || !s || !AE.graphLive) continue;
+      const pitch = s.pitch;
+      s.synced = false;
+      if (!DECKS.sync(slot)){ s.pitch = pitch; s.synced = true; try { SPEED.apply(); } catch (e){} }
+    }
+    if (p.focus === 0 || p.focus === 1) DECKS.focus = p.focus;
+    // the rack before the lock: it needs nothing from the phase, and the lock may wait on a slow seek
+    const rack = this._rack(p);
+    // the two records put back in phase: B where it stood, plus the time since A started, at B's rate
+    if (bOn && p.idle.rolling && tA && !B.a.paused) await this._lock(AE.decks[air], B, p.air.pos, p.idle.pos, tA, gen);
+    if (gen !== this._gen) return;
+    if (bOn) got[0] = T('both decks');
+    if (p.open && BOOTH.open) got.push(T('the booth'));
+    if (rack) got.push(T('the effects'));
+    if (p.loop && FX.loop && !FX.loop.roll) got.push(T('the loop'));
+    FX.auto = p.fx.auto;               // (a loop latched is a hand on the rack: the AUTO the DJ left is put back)
+    if (p.stage && typeof STAGE !== 'undefined' && !STAGE.on && this._stage(p.stage)) got.push(T('the stage'));
+    const line = T('Brought back: {what}', { what: got.join(', ') });
+    ACTIVITY.log('system', line);
+    if (p.more && !quiet) toast(line);
+    PERSIST.poke();
+  },
+  // the rack's unit and the deck filters, where the graph is live; true when anything came back
+  _rack(p){
+    if (!FX.live()) return false;
+    let any = false;
+    if (p.fx.unit){ FX.set(p.fx.unit); any = FX.unit === p.fx.unit; }
+    p.fx.filterX.forEach((x, i) => {
+      if (!x || !AE.decks || !AE.decks[i]) return;
+      FX.filterX[i] = x; try { FX._handOn(AE.decks[i], x); any = true; } catch (e){}
+    });
+    return any;
+  },
+  /* THE MEASURED PHASE LOCK. B was at pB when A was at pA; B belongs at pB plus
+     however far A has come since, at the two rates — read off A's own element,
+     two media clocks in one task, which a tape loop leaves running on beneath
+     it. Only a re-seek loop wraps A's element, and there the wall clock since A
+     passed pA (tA) stands in. One seek, then its own landing lag learned from
+     the miss it left, at most four. */
+  async _lock(A, B, pA, pB, tA, gen){
+    let lead = 0, e = NaN;
+    for (let i = 0; i < 4 && gen === this._gen; i++){
+      const rB = B.a.playbackRate || 1, rA = A.a.playbackRate || 1;
+      const wraps = !!(FX.loop && typeof LOOPER !== 'undefined' && !LOOPER.engaged());
+      const want = wraps ? pB + (performance.now() - tA) / 1000 * rB : pB + (A.a.currentTime - pA) * rB / rA;
+      e = B.a.currentTime - want;
+      if (Math.abs(e) < 0.004 || B.a.paused) break;
+      if (i > 0) lead -= e;
+      try { B.a.currentTime = Math.max(0, want + lead); } catch (x){ break; }
+      await new Promise(r => { const f = () => { B.a.removeEventListener('seeked', f); r(); }; B.a.addEventListener('seeked', f); setTimeout(f, 1500); });
+      await new Promise(r => setTimeout(r, 150));
+    }
+    return e;
+  },
+  /* the stage last. A corner window is built again; real screens the lost booth
+     opened are still out there, listening on the channel — the stage is lit
+     and they answer. If none has in 6.5 s, it is let go. */
+  _stage(st){
+    try {
+      if (st.pip){ STAGE.openPip({ n: st.n }); return true; }
+      STAGE.on = true; STAGE.wake(true); STAGE.setMini(true); STAGE._wallKey = ''; STAGE.pushWall(true);
+      setTimeout(() => { if (STAGE.on && !STAGE.live()) STAGE.stop(); }, 6500);
+      return true;
+    } catch (e){ return false; }
+  },
+};
+
+{
+  const b = id => document.getElementById(id);
+  // click only: a focused button's Space or Enter arrives here as its click (see the keyboard handler)
+  if (b('resumeSet')) b('resumeSet').addEventListener('click', () => RESUME.go(true));
+  if (b('resumeAir')) b('resumeAir').addEventListener('click', () => RESUME.go(false));
+  if (b('resumeLater')) b('resumeLater').addEventListener('click', () => RESUME.later());
+}
 
 /* ---- play history: append-only events, the memories substrate ----
    {key, startedAt, playedSeconds, completed, type:'play'|'skip'}
@@ -28325,6 +28729,8 @@ function autoApplyVerdict(){
 function boothInUse(){
   try {
     if (typeof BOOTH !== 'undefined' && BOOTH.open) return true;
+    // the Resume card up: a set laid out paused, waiting for its tap — a swap now would land under the card
+    if (typeof RESUME !== 'undefined' && RESUME.card) return true;
     if (typeof DECKS !== 'undefined' && DECKS.slots && DECKS.slots.some(s => s && s.owner === 'hand')) return true;
     if (typeof VINYL !== 'undefined' && VINYL.engaged) return true;
     if (typeof LOOPER !== 'undefined' && LOOPER.engaged && LOOPER.engaged()) return true;
@@ -28656,31 +29062,78 @@ try {
    ("the browser restarted the page") instead of "it just refreshed", and the
    count in localStorage makes a pattern visible in the activity panel. */
 const ALIVE_KEY = 'mb8_alive';
+/* A PAGE'S PROOF OF LIFE. The mark says a page was here; the lock says it still
+   is. Each page takes a Web Lock named for its own id and holds it for as long
+   as it lives — the browser lets go of it when the page goes, a kill included —
+   so a boot handed a mark whose lock is still held (a duplicated tab, a
+   window.open copy: both inherit the sessionStorage) knows the page that wrote
+   it is alive in another tab, and says nothing. `ready` settles with the
+   verdict once that is known; the restore reads it. Without Web Locks (iOS
+   before 15.4) the role check alone decides. */
+const ALIVE = {
+  id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+  verdict: null, ready: Promise.resolve(null), _release: null,
+  hold(){
+    try {
+      if (this._release || !navigator.locks || !navigator.locks.request) return;
+      navigator.locks.request('mb8-alive:' + this.id, () => new Promise(res => { this._release = res; })).catch(() => {});
+    } catch (e){}
+  },
+  // let go in pagehide: a held lock would keep the page out of the back-forward cache
+  letGo(){ const r = this._release; this._release = null; if (r) try { r(); } catch (e){} },
+  async held(id){
+    try { const q = await navigator.locks.query(); return (q.held || []).some(l => l.name === 'mb8-alive:' + id); }
+    catch (e){ return false; }
+  },
+};
 function aliveMark(){
   try {
     const cur = (typeof player !== 'undefined' && player.tracks) ? player.tracks[player.cur] : null;
-    sessionStorage.setItem(ALIVE_KEY, JSON.stringify({ t: Date.now(), b: MB8_BUILD,
+    sessionStorage.setItem(ALIVE_KEY, JSON.stringify({ t: Date.now(), b: MB8_BUILD, id: ALIVE.id,
       cur: cur ? String(cur.title || '') : '', playing: !!(typeof player !== 'undefined' && player.playing) }));
   } catch (e){}
 }
-(function(){
+/* ONLY THE BOOTH KEEPS A MARK. A stage screen and a corner window (a frame in
+   the booth's own page, sharing its sessionStorage) wrote theirs into the same
+   key — the booth's mark flipped between idle and playing, and was taken away
+   by a corner window's pagehide when the stage stopped. stageRole is the
+   hoisted function: `const STAGE` is declared far below, and reading it here
+   would throw. */
+if (stageRole(location.search).role !== 'screen' && window.top === window) (function(){
   let prior = null;
   try { prior = JSON.parse(sessionStorage.getItem(ALIVE_KEY) || 'null'); } catch (e){}
-  const v = restartVerdict({ alive: prior, updatedFrom: !!window.__mb8SwapReturn, now: Date.now() });
-  if (v){
+  ALIVE.hold();
+  const name = ownerAlive => {
+    const v = restartVerdict({ alive: prior, updatedFrom: !!window.__mb8SwapReturn, now: Date.now(), ownerAlive });
+    ALIVE.verdict = v;
+    if (!v) return null;
     let n = 0;
-    try { n = (Number(localStorage.getItem('mb8_restarts')) || 0) + 1; localStorage.setItem('mb8_restarts', String(n)); } catch (e){}
+    try {
+      n = (Number(localStorage.getItem('mb8_restarts')) || 0) + 1; localStorage.setItem('mb8_restarts', String(n));
+      let at = []; try { at = JSON.parse(localStorage.getItem('mb8_restarts_at') || '[]'); } catch (e){}
+      v.times = restartTimes(at, Date.now());
+      localStorage.setItem('mb8_restarts_at', JSON.stringify(v.times));
+    } catch (e){}
     const ago = Number.isFinite(v.ageMs) ? activityAgo(v.ageMs) : '?';
     ACTIVITY.log('system', T('The browser restarted this page on its own (not an update) — last seen alive {ago}{playing}{cur} · {n} such restarts on this device', {
       ago, n, playing: v.playing ? T(', playing') : '', cur: v.cur ? T(' “{title}”', { title: v.cur }) : '' }));
-    toast(v.playing
-      ? T('The browser restarted this page on its own — your place was kept. Tap <b>play</b> to pick the set back up.')
-      : T('The browser restarted this page on its own — your place was kept.'));
-  }
+    // (said on screen by the boot, once it knows what came back: the card, the place kept, or neither)
+    return v;
+  };
+  /* asked twice, a quarter second apart: the page the browser is tearing down
+     can still hold its lock for a moment, and that is a restart, not a copy */
+  if (prior && prior.id && navigator.locks && navigator.locks.query){
+    ALIVE.ready = (async () => {
+      let owner = await ALIVE.held(prior.id);
+      if (owner){ await new Promise(r => setTimeout(r, 250)); owner = await ALIVE.held(prior.id); }
+      return name(owner);
+    })();
+  } else ALIVE.ready = Promise.resolve(name(false));
   aliveMark();
   setInterval(aliveMark, 5000);
-  window.addEventListener('pagehide', () => { try { sessionStorage.removeItem(ALIVE_KEY); } catch (e){} });
-  window.addEventListener('pageshow', aliveMark);   // back out of the page cache: alive again
+  window.addEventListener('pagehide', () => { try { sessionStorage.removeItem(ALIVE_KEY); } catch (e){} ALIVE.letGo(); });
+  // back out of the page cache: alive again, and holding its lock again
+  window.addEventListener('pageshow', ev => { if (ev.persisted) ALIVE.hold(); aliveMark(); });
 })();
 setInterval(maybeAutoApply, 5000);
 el.btnUpdate.addEventListener('click', () => updateCardOpen(!document.getElementById('updateCard').classList.contains('in')));
@@ -31114,7 +31567,11 @@ const FX = {
   },
 
   /* ---- loops and rolls ------------------------------------------------ */
-  setLoop(beats, roll, landed){
+  /* `at`: a loop brought back by a restart (RESUME), cut at its OWN saved
+     in-point rather than at the grid line under the playhead — the record was
+     laid inside it. Where the tape does not hold that far back (a fresh page's
+     tape never does), the re-seek loop takes it, at that in-point. */
+  setLoop(beats, roll, landed, at){
     const d = activeDeck();
     if (!d || !player.playing) return;
     // a loop belongs to the record on air: the needle, the lanes, the jog and the commit all follow the air.
@@ -31161,13 +31618,15 @@ const FX = {
        there is no tape at all (iOS, element-direct) the constraint does not
        apply: the old re-seek loop does not need one, and Infinity leaves
        loopBounds exactly as it was. */
-    let b = loopInPoint(d.a.currentTime, this.grid(), bpm, beats, taped ? LOOPER.have(slot) : Infinity);
-    const took = taped && LOOPER.arm(b.start, b.len, roll ? 'roll' : 'loop', slot);
+    const kept = at != null && isFinite(at) && at >= 0;
+    let b = kept ? { start: at, len: beatLen(beats, bpm), end: at + beatLen(beats, bpm) }
+      : loopInPoint(d.a.currentTime, this.grid(), bpm, beats, taped ? LOOPER.have(slot) : Infinity);
+    const took = taped && (!kept || LOOPER.have(slot) >= d.a.currentTime - at) && LOOPER.arm(b.start, b.len, roll ? 'roll' : 'loop', slot);
     if (!took){
       if (taped){
         // the tape would not take it after all: the re-seek loop needs no tape — and fights a platter
         if (typeof VINYL !== 'undefined') VINYL.drop(slot);
-        b = loopInPoint(d.a.currentTime, this.grid(), bpm, beats, Infinity);
+        if (!kept) b = loopInPoint(d.a.currentTime, this.grid(), bpm, beats, Infinity);
       }
       LOOPER.cancel();
     }
@@ -34174,6 +34633,36 @@ const BOOTH = {
   },
   // a hand just committed a deck: the plan line says so, for a few seconds
   handDone(slot){ this._handDone = { deck: slot ? 'B' : 'A', until: performance.now() + 4000 }; },
+  /* WHAT THE BOOTH IS, both decks sampled in one task (PERSIST nests it as
+     `booth`; liveRestorePlan reads it). A deck still landing reads where it is
+     going; the record on air under a held tape loop, where the loop is. While
+     the Resume card is up the booth on screen is only laid out, paused: the
+     card's own snapshot is what stands, so a swap taken then carries it. */
+  snapshot(){
+    if (typeof RESUME !== 'undefined' && RESUME.card && RESUME.card.booth) return RESUME.card.booth;
+    if (!AE.decks) return null;
+    const pend = DECKS._pendingFresh() ? DECKS._pendingIdle : null;
+    const decks = [0, 1].map(i => {
+      const d = AE.decks[i], s = DECKS.slots[i], onAir = i === AE.active;
+      if (!onAir && pend && pend.idle)
+        return { key: pend.idle.key, pos: pend.idle.pos != null ? pend.idle.pos : pend.idle.cue, rolling: !!pend.idle.rolling,
+          owner: 'hand', pitch: pend.idle.pitch || 1, synced: !!pend.idle.synced, cue: pend.idle.cue || 0 };
+      const cueing = typeof MIXER !== 'undefined' && MIXER.cueing(d);
+      const pos = onAir ? PERSIST._pos() : ((d._seekTo != null && (d.a.seeking || d.a.readyState < 1)) ? d._seekTo : d.a.currentTime);
+      return { key: trackKey(DECKS.track(i)) || null, pos: isFinite(pos) ? pos : 0,
+        rolling: onAir ? !!player.playing : (!d.a.paused && !d.a.ended && !cueing),
+        owner: onAir ? 'air' : s.owner, pitch: s.pitch > 0 ? s.pitch : 1, synced: !!s.synced, cue: s.cue || 0 };
+    });
+    const L = FX.loop, st = typeof STAGE !== 'undefined' ? STAGE : null;
+    return { v: 2, ts: Date.now(), open: this.open, air: AE.active, phase: typeof MIXER !== 'undefined' ? MIXER.phase : 'idle',
+      focus: pend && (pend.focus === 0 || pend.focus === 1) ? pend.focus : DECKS.focus,
+      fader: { x: pend && pend.fader && isFinite(pend.fader.x) ? pend.fader.x : DECKS.fader.x, curve: DECKS.fader.curve },
+      decks,
+      fx: { unit: FX.unit, amt: Object.assign({}, FX.amt), mix: Object.assign({}, FX.mix), auto: FX.auto,
+        eq: Object.assign({}, FX.eq), filterX: FX.filterX.slice(), room: FX.room, pingpong: FX.pingpong },
+      loop: L ? { start: L.start, len: L.len, beats: L.beats, roll: !!L.roll } : null,
+      stage: st ? { on: !!st.on, n: Math.max(1, st.pips.length + st.wins.length), pip: !!st.pip } : null };
+  },
   /* a nudge from a key is the hand's whole gesture at once — take the handle,
      move it, let go — so the arbiter reads every key the way it reads a finger */
   nudgeFader(to){
@@ -35969,6 +36458,14 @@ document.addEventListener('keydown', () => { boothFocus.pressed = null; }, true)
 window.addEventListener('keydown', ev => {
   // (the crossfader's band is an input too, but the booth's keys are its keys: it stops the ones it takes)
   if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'TEXTAREA') && ev.target !== el.xfader) return;
+  /* THE RESUME CARD OWNS SPACE AND ENTER while it is up: its buttons their own
+     (a focused one is activated by the browser, through the same handler as a
+     click), and a Space anywhere else is its first button — never PLAY on the
+     record on air alone, with the card left standing over the set. */
+  if (RESUME.card && (ev.key === ' ' || ev.key === 'Enter') && !ev.metaKey && !ev.ctrlKey && !ev.altKey){
+    if (ev.target && ev.target.closest && ev.target.closest('#resumeCard')) return;
+    if (ev.key === ' '){ ev.preventDefault(); if (!ev.repeat) RESUME.go(RESUME.primary()); return; }
+  }
   // a booth button the keys walked to owns its Space and Enter: the press is its own, never the room's play / pause as well.
   // One the mouse left focused does not: Space falls through to the room, whose preventDefault also keeps the button unpressed.
   if ((ev.key === ' ' || ev.key === 'Enter') && ev.target && ev.target.closest && ev.target.closest('#booth button') && ev.target !== boothFocus.byPointer) return;
@@ -76871,7 +77368,9 @@ function frame(now){
   persistAccum += dt;
   if (persistAccum > 5){
     persistAccum = 0;
-    if (player.playing){ PERSIST.save(); mediaSessionPosition(); }
+    // …and while a hand's record rolls or the booth is open: a paused transport is not a booth at rest
+    if (player.playing || DECKS.handRolling() || BOOTH.open) PERSIST.save();
+    if (player.playing) mediaSessionPosition();
   }
 
   STAGE.push(now);                     // ~30 Hz, and nothing at all unless a screen is lit
@@ -77383,8 +77882,10 @@ const ONBOARD = {
 
 /* flush pending state when the app is backgrounded or killed mid-track —
    the §10.8 contract: kill, relaunch, restored paused at position, one tap */
-window.addEventListener('pagehide', () => { PERSIST.save(); });
-document.addEventListener('visibilitychange', () => { if (document.hidden) PERSIST.save(); });
+window.addEventListener('pagehide', () => { PERSIST.save(); PERSIST.mirror(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden){ PERSIST.save(); PERSIST.mirror(); } });
+// the session mirror's own clock: four times a second while anything plays or the booth is open (see PERSIST.mirror)
+setInterval(() => { if (player.playing || DECKS.handRolling() || BOOTH.open) PERSIST.mirror(); }, 250);
 
 /* MACPROMO — a quiet, once-ever nudge for Mac users on the web: the same player,
    but better as a native app. Never on iOS, never inside the app; deferred while
@@ -80907,14 +81408,23 @@ const PIANO = {
       const ritual = ritualByKey(params.get('ritual') || '');
       if (ritual){
         // a home-screen shortcut or shared link: explicit intent beats restore
+        PERSIST.ready = true;
         engageRitual(ritual);
       } else if (deepLinkTrack(params.get('t'))){
         // a shared track: cued paused (phones require the gesture anyway)
+        PERSIST.ready = true;
       } else {
         const restored = await PERSIST.restore();
+        PERSIST.ready = true;          // the stored set has been read: from here a save writes the set as it is
         if (restored){
           player.renderList();
-          toast(T('Restored — tap play to resume'));
+          /* SAY WHAT CAME BACK. The card says it when it is up; otherwise a
+             restart is told the place was kept only when it was */
+          const v = ALIVE.verdict;
+          if (!RESUME.card) toast(!v ? T('Restored — tap play to resume') : v.playing
+            ? T('The browser restarted this page on its own — your place was kept. Tap <b>play</b> to pick the set back up.')
+            : T('The browser restarted this page on its own — your place was kept.'));
+          RESUME.told = true;
         } else {
           // a first visit: a real library opens on the crates chooser — and,
           // the very first time, the onboarding story runs ahead of it (what
@@ -80937,6 +81447,8 @@ const PIANO = {
     }
     registerSW();
   }
+  // a restart nothing could be given back for (no saved set, no catalog): said plainly, with no promise in it
+  ALIVE.ready.then(v => { if (v && !RESUME.told) toast(T('The browser restarted this page on its own.')); });
   UPDATE.paint();                // a deferral from a past session shows at once
   try { LOOK.apply(); } catch (e){}                // a kept look in the link walks the dials back
   try { LONE.start(); } catch (e){}                // the ring goes to the one action worth pressing
