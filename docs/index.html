@@ -4620,6 +4620,7 @@ body.booth-open .trk .ld{display:inline-block}
   <ul class="up-notes" id="upNotes"></ul>
   <div class="up-fine" id="upDeferNote" hidden></div>
   <div class="up-fine" id="upShowNote" hidden>⚡ SHOW is on — nothing ever applies by itself during a set.</div>
+  <div class="up-fine" id="upStageNote" hidden>The stage is lit — nothing applies by itself while screens are watching. Update now applies it at once; the screens will drop and need reconnecting.</div>
   <div class="up-fine" id="upApplyNote">Applying saves your place first — everything restores, music resumes paused where it was.</div>
   <div class="bp-row">
     <button class="bp-later" id="upClose" type="button">Close</button>
@@ -7093,6 +7094,12 @@ function updateGate(o){
      first poll with the page visible and the booth at rest. */
   if (o.hidden) return 'wait';
   if (o.booth) return 'wait';
+  /* …NOR A BOOTH THE STAGE HANGS OFF. Screens a room away, a wire code read
+     aloud, a crowd of phones following the palette — none of it plays a note
+     here, so the booth read as a quiet room, reloaded, and every screen went
+     dark mid-set waiting for a partner that would never speak again. A tap on
+     Update still applies it; nothing else does while the stage is lit. */
+  if (o.stage) return 'wait';
   if (o.armed === 'afterTrack') return (o.trackChanged || !o.playing) ? 'apply' : 'wait';
   /* THE LOOP BRAKE. Applying an update reloads the page, and a reloaded page
      asks again — so if a swap ever fails to change what the shell reports (a
@@ -7120,7 +7127,7 @@ function updateGate(o){
      idle room, and the page reloaded under the hands cueing the next one — on
      an iPhone, with its decks handed back and the booth shut. The Update
      button is there the whole time. */
-  // (the booth and a hidden page were answered above, before the listener's own wish — they hold that too)
+  // (the booth, the stage and a hidden page were answered above, before the listener's own wish — they hold that too)
   if (Number(o.touchedAgo) < UP_TOUCH_MS) return 'wait';
   /* THE QUIET IS A DURATION, NOT AN INSTANT. "Not playing right now" is true in
      the two-second gap while the next track's element loads, true during a phone
@@ -27911,6 +27918,7 @@ function autoApplyVerdict(){
     busy: appInUse(),
     booth: boothInUse(),
     hidden: !!document.hidden,
+    stage: stageInUse(),
     touchedAgo: Date.now() - UPDATE._lastTouchAt,
   });
 }
@@ -27926,6 +27934,30 @@ function boothInUse(){
     if (typeof FX !== 'undefined' && FX.loop) return true;
     if (typeof MIXER !== 'undefined' && (MIXER.phase === 'running' || MIXER.phase === 'manual')) return true;
     if (typeof DECKROUTE !== 'undefined' && DECKROUTE.phase !== 'direct') return true;
+  } catch (e){}
+  return false;
+}
+/* a booth the stage hangs off: screens lit (heard from in the last few
+   seconds), a corner window, a stage window of ours still open, a monitor the
+   shell filled, a wire code out or a screen joined by it — or a crowd following
+   the pulse. NOT the raw peer map: it refills from any screen still saying
+   'here' and would hold forever. NOT a placed monitor whose window was closed
+   by its own close box — on the web that sends 'screen-gone', which drops only
+   the peer, so STAGE.placed stays full until Stage off; the window itself
+   (wins[i].closed) is the truth. The shell's own windows are the shell's: it
+   says 'stage-closed' when one goes, and the stage stops. NOT a phone tuned
+   to a crowd: its ?crowd= address rejoins on reload by itself. A wire code
+   nobody has joined yet still holds — the code is on a screen somewhere,
+   being read aloud. */
+function stageInUse(){
+  try {
+    if (typeof STAGE !== 'undefined' && STAGE.on && !STAGE.screen()){
+      if (STAGE.live() > 0 || STAGE.pips.length) return true;
+      if (STAGE.wins.some(w => w && !w.closed)) return true;
+      if (typeof NATIVE !== 'undefined' && NATIVE.ready() && Object.keys(STAGE.placed).length) return true;
+      if (typeof WIRE !== 'undefined' && (WIRE.code || WIRE.count())) return true;
+    }
+    if (typeof CROWD !== 'undefined' && CROWD.on) return true;
   } catch (e){}
   return false;
 }
@@ -28114,7 +28146,7 @@ function updateCardCurrent(){
   if (b) b.textContent = MB8_BUILD + T(' — the newest deploy there is');
   const list = document.getElementById('upNotes');
   if (list) list.innerHTML = '<li>' + T('Checked against the site itself just now — nothing newer to bring you.') + '</li>';
-  for (const id of ['upDeferNote', 'upShowNote', 'upApplyNote', 'upLater', 'upAfter', 'upNow']){
+  for (const id of ['upDeferNote', 'upShowNote', 'upStageNote', 'upApplyNote', 'upLater', 'upAfter', 'upNow']){
     const n = document.getElementById(id);
     if (n) n.hidden = true;
   }
@@ -28171,6 +28203,10 @@ function updateCardOpen(open){
   }
   const showNote = document.getElementById('upShowNote');
   if (showNote) showNote.hidden = !(typeof POWER !== 'undefined' && POWER.mode === 'show');
+  // …and a booth the stage hangs off says why nothing lands by itself, and
+  // what a tap costs: the screens drop with the reload and are joined again
+  const stageNote = document.getElementById('upStageNote');
+  if (stageNote) stageNote.hidden = UPDATE.source === 'native' || !stageInUse();
   // say what they already chose, so "Later" reads as a kept promise rather than
   // an app that forgot and is asking again
   const dNote = document.getElementById('upDeferNote');

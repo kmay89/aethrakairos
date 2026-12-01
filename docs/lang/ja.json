@@ -481,6 +481,7 @@
  "Kept in this browser only — nothing transmits, ever.": "このブラウザの中だけに保存 — 何も、決して送信されません。",
  "Update ready": "アップデートの準備ができました",
  "⚡ SHOW is on — nothing ever applies by itself during a set.": "⚡ SHOWがオンです — セットの最中に何かがひとりでに適用されることはありません。",
+ "The stage is lit — nothing applies by itself while screens are watching. Update now applies it at once; the screens will drop and need reconnecting.": "ステージが点灯中です — スクリーンが映している間は、何もひとりでに適用されません。「今すぐアップデート」ですぐに適用されますが、スクリーンは切断され、再接続が必要になります。",
  "Applying saves your place first — everything restores, music resumes paused where it was.": "適用の前にまず現在地を保存します — すべてが復元され、音楽は元の位置で一時停止のまま戻ります。",
  "Later": "あとで",
  "After this track": "この曲のあとで",

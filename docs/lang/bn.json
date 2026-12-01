@@ -481,6 +481,7 @@
  "Kept in this browser only — nothing transmits, ever.": "শুধু এই ব্রাউজারেই জমা থাকে — কখনও কিছু পাঠানো হয় না।",
  "Update ready": "আপডেট প্রস্তুত",
  "⚡ SHOW is on — nothing ever applies by itself during a set.": "⚡ SHOW চালু আছে — একটা সেটের মাঝে কখনও কিছু নিজে থেকে প্রয়োগ হয় না।",
+ "The stage is lit — nothing applies by itself while screens are watching. Update now applies it at once; the screens will drop and need reconnecting.": "স্টেজ জ্বলছে — স্ক্রিনগুলো দেখতে থাকা অবস্থায় কিছুই নিজে থেকে প্রয়োগ হয় না। ‘এখনই আপডেট করুন’ সঙ্গে সঙ্গে প্রয়োগ করে; স্ক্রিনগুলো বিচ্ছিন্ন হবে এবং আবার সংযোগ করতে হবে।",
  "Applying saves your place first — everything restores, music resumes paused where it was.": "প্রয়োগ করার আগে প্রথমে আপনার জায়গাটা সংরক্ষণ করা হয় — সবকিছু ফিরে আসে, গান থামা অবস্থায় যেখানে ছিল সেখান থেকেই আবার শুরু হয়।",
  "Later": "পরে",
  "After this track": "এই ট্র্যাকের পর",

@@ -481,6 +481,7 @@
  "Kept in this browser only — nothing transmits, ever.": "เก็บไว้ในเบราว์เซอร์นี้เท่านั้น — ไม่ส่งไปที่ไหนเลย",
  "Update ready": "อัปเดตพร้อมแล้ว",
  "⚡ SHOW is on — nothing ever applies by itself during a set.": "⚡ SHOW เปิดอยู่ — ไม่มีอะไรติดตั้งเองระหว่างเซ็ตเพลงเด็ดขาด",
+ "The stage is lit — nothing applies by itself while screens are watching. Update now applies it at once; the screens will drop and need reconnecting.": "เวทีกำลังเปิดไฟ — ระหว่างที่จอต่าง ๆ กำลังแสดงอยู่ จะไม่มีอะไรติดตั้งเอง กด อัปเดตเลย เพื่อติดตั้งทันที แต่จอทั้งหมดจะหลุดและต้องเชื่อมต่อใหม่",
  "Applying saves your place first — everything restores, music resumes paused where it was.": "การติดตั้งจะบันทึกตำแหน่งของคุณไว้ก่อน — ทุกอย่างจะกลับมาเหมือนเดิม เพลงจะหยุดชั่วคราวรอไว้ที่จุดเดิม",
  "Later": "ไว้ทีหลัง",
  "After this track": "หลังแทร็กนี้",

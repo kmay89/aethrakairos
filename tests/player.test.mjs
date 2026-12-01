@@ -3795,6 +3795,64 @@ test('updateGate: a DJ in the booth is not a quiet room, and a hidden page never
   for (const k of ['BOOTH.open', "s.owner === 'hand'", 'VINYL.engaged', 'LOOPER.engaged()', 'FX.loop', "MIXER.phase === 'running'", "DECKROUTE.phase !== 'direct'"])
     assert.ok(body.includes(k), 'boothInUse reads ' + k);
 });
+test('updateGate: a booth driving stage screens, wired screens or a crowd never reloads itself', () => {
+  /* nothing plays on the booth while it drives a room's screens, so every
+     listener gate read "quiet", the page reloaded, and every screen went dark */
+  assert.equal(S.updateGate({ ready: true, stage: true, quietFor: 3e5, touchedAgo: 1e5, now: 1 }), 'wait');
+  assert.equal(S.updateGate({ ready: true, stage: true, armed: 'afterTrack', trackChanged: true, quietFor: 3e5, touchedAgo: 1e5, now: 1 }), 'wait',
+    'not even "after this track": the boundary does not make the screens reconnect');
+  // stage:false is exactly today's gate, verdict for verdict
+  const keys = { playing: [false, true], quietFor: [0, 3e5], touchedAgo: [0, 1e5], armed: ['', 'afterTrack'],
+    trackChanged: [false, true], show: [false, true], busy: [false, true], booth: [false, true], hidden: [false, true],
+    applies: [0, S.UP_APPLY_CAP], snoozedUntil: [0, 9e9], native: [false, true], requested: [false, true] };
+  const names = Object.keys(keys);
+  for (let m = 0; m < (1 << names.length); m++){
+    const o = { ready: true, now: 1 };
+    names.forEach((k, i) => { o[k] = keys[k][(m >> i) & 1]; });
+    assert.equal(S.updateGate({ ...o, stage: false }), S.updateGate(o), 'stage:false changes nothing: ' + JSON.stringify(o));
+  }
+  assert.equal(S.UP_APPLY_CAP, 3, 'the loop brake is unchanged');
+  // wired after the booth, read live, and said on the card
+  assert.match(html, /booth: boothInUse\(\),\s*hidden: !!document\.hidden,\s*stage: stageInUse\(\),/, 'autoApplyVerdict feeds the stage');
+  assert.match(html, /if \(o\.booth\) return 'wait';\s*\/\*[\s\S]*?\*\/\s*if \(o\.stage\) return 'wait';\s*if \(o\.armed === 'afterTrack'\)/, 'checked after the booth, before the wish');
+  const si = html.indexOf('function stageInUse(){');
+  assert.ok(si > 0, 'stageInUse exists');
+  const src = html.slice(si, html.indexOf('\n}\n', si) + 3);
+  assert.doesNotMatch(src, /peers\.size/, 'never the raw peer map: it refills from screens still saying here');
+  assert.doesNotMatch(src, /tuned/, 'a phone tuned to a crowd rejoins by its own address');
+  const run = (stage, wire, crowd, native) => new Function('STAGE', 'WIRE', 'CROWD', 'NATIVE', src + '\nreturn stageInUse();')(
+    Object.assign({ on: true, screen: () => false, live: () => 0, pips: [], wins: [], placed: {}, peers: new Map([['s1', {}], ['s2', {}]]) }, stage),
+    Object.assign({ code: null, count: () => 0 }, wire), Object.assign({ on: false, tuned: false }, crowd),
+    Object.assign({ ready: () => false }, native));
+  assert.equal(run({}), false, 'a stage with nothing lit (the peer map is full of stale entries) does not hold');
+  assert.equal(run({ on: false, live: () => 2 }), false, 'no stage, no hold');
+  assert.equal(run({ live: () => 1 }), true, 'a screen heard from');
+  assert.equal(run({ pips: [{}] }), true, 'a corner window');
+  assert.equal(run({ wins: [{ closed: false }] }), true, 'a stage window of ours, still open, before it has spoken');
+  /* A WINDOW SHUT BY ITS OWN CLOSE BOX sends 'screen-gone', which drops the
+     peer and nothing else: STAGE.on and STAGE.placed stay set until Stage off,
+     and counting the placed entry held every update for the rest of the night. */
+  assert.equal(run({ wins: [{ closed: true }], placed: { s1: { display: 1 } } }), false,
+    'a placed monitor whose window was closed is not a screen');
+  assert.equal(run({ wins: [{ closed: true }, { closed: false }], placed: { s1: { display: 1 }, s2: { display: 2 } } }), true,
+    '…while one still open is');
+  assert.equal(run({ placed: { s1: { display: 1 } } }, {}, {}, { ready: () => true }), true,
+    'the shell\'s monitors count: it stops the stage itself when one closes');
+  assert.equal(run({}, { code: 'ABCD' }), true, 'a wire code out with nobody joined yet still holds — it is being read aloud');
+  assert.equal(run({}, { count: () => 1 }), true, 'a screen joined over the wire');
+  assert.equal(run({ on: false }, {}, { on: true }), true, 'a crowd following the pulse');
+  assert.equal(run({ on: false }, {}, { tuned: true }), false, 'a phone in the crowd is not a booth');
+  assert.equal(run({ screen: () => true, live: () => 1 }), false, 'a stage screen is answered in autoApplyVerdict, not here');
+  // the card says why nothing lands by itself, and what a tap costs
+  const note = 'The stage is lit — nothing applies by itself while screens are watching. Update now applies it at once; the screens will drop and need reconnecting.';
+  assert.ok(html.includes('<div class="up-fine" id="upStageNote" hidden>' + note + '</div>'), 'the static note, beside the SHOW note');
+  assert.match(html, /const stageNote = document\.getElementById\('upStageNote'\);\s*if \(stageNote\) stageNote\.hidden = UPDATE\.source === 'native' \|\| !stageInUse\(\);/);
+  assert.match(html, /for \(const id of \['upDeferNote', 'upShowNote', 'upStageNote', 'upApplyNote', 'upLater', 'upAfter', 'upNow'\]\)/, '"up to date" hides it');
+  for (const f of readdirSync(join(root, 'docs/lang')).filter(f => f.endsWith('.json'))){
+    const pack = JSON.parse(readFileSync(join(root, 'docs/lang', f), 'utf8'));
+    assert.ok(typeof pack[note] === 'string' && pack[note] && pack[note] !== note, f + ' translates the stage note');
+  }
+});
 test('the update flow in the player: the quiet is counted from boot, coming back is a touch, a hand\'s record is music', () => {
   const up = html.slice(html.indexOf('const UPDATE = {'), html.indexOf('const UPDATE = {') + 4000);
   assert.match(up, /_bootAt: Date\.now\(\),\s*_lastTouchAt: Date\.now\(\),[^\n]*\n\s*_lastPlayingAt: Date\.now\(\),/, 'a fresh page is quiet SINCE BOOT, not quiet forever (it reloaded itself seconds after painting)');
