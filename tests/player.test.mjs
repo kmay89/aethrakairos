@@ -1501,6 +1501,17 @@ test('the score: tonal voices interpolate, the punch holds its step', () => {
   assert.equal(S.envSample({ hz: 4, b: '1' }, 1), null, 'partial env refused');
 });
 
+test('the score: the shipped demo\'s label is the rate its steps really have', () => {
+  // DEMO_TRACK's env is features.band_env output: seven 512-sample hops a step,
+  // 12.3047 Hz. Labelled 12, every reader (t·hz) put its light seconds late.
+  const src = html.slice(html.indexOf('const DEMO_TRACK = {'));
+  const dur = Number(src.match(/duration: ([\d.]+)/)[1]);
+  const env = JSON.parse(src.match(/env: (\{.*\}),\n/)[1]);
+  for (const k of ['b', 'm', 't', 'o'])
+    assert.ok(Math.abs(env[k].length - dur * env.hz) <= 3, k + ': ' + env[k].length + ' steps for ' + dur + ' s at ' + env.hz + ' Hz');
+  assert.ok(Math.abs(env.hz - 12.3047) < 1e-9, 'the pipeline\'s rate: ' + env.hz);
+});
+
 // ---------------------------------------------------------------- media clock + mix-now
 
 test('media clock: regression recovers a jittery quantized position to sub-2ms', () => {
