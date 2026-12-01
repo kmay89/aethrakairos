@@ -27503,10 +27503,20 @@ if (IS_MAC && el.btnInstall){
 }
 el.btnInstall.addEventListener('click', () => {
   if (IS_MAC){
-    // a click is a user gesture, so this is the window.open that is never
-    // blocked; falling back to a plain navigation if it somehow is
-    const w = window.open('mac.html', '_blank', 'noopener');
-    if (!w) location.href = 'mac.html';
+    /* A NEW TAB, NEVER THIS ONE. window.open(…, 'noopener') returns null BY
+       SPEC — the opener is not told about a window it gave away — so the
+       "blocked" fallback below it ran on every click, and location.href
+       carried the player itself off to mac.html: the set stopped to read
+       about an app. The promo card's own link is the pattern: a real anchor,
+       target=_blank rel=noopener, clicked inside this gesture (nothing is
+       awaited before it, so Safari counts it as the click it is). There is
+       no fallback to a navigation, ever; at worst the tab does not open. */
+    const a = document.createElement('a');
+    a.href = 'mac.html'; a.target = '_blank'; a.rel = 'noopener';
+    a.hidden = true;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
     return;
   }
   if (!deferredInstall) return;

@@ -3875,6 +3875,24 @@ test('updateGate + updateOffer: the Mac app is a different artefact, asked for b
   const key = S.updateOfferKey('native-0.1.1', '0.2.0');
   assert.equal(S.updateOffer({ source: 'native', build: '0.2.0', running: run, key, tried: key }), 'applied');
 });
+test('the Mac button opens a new tab and never navigates the player', () => {
+  /* window.open(…, 'noopener') returns null by spec, so its "blocked" fallback —
+     location.href = 'mac.html' — ran on EVERY click and took the set with it.
+     The handler is a synchronous anchor click now, with nothing to fall back to. */
+  const at = html.indexOf("el.btnInstall.addEventListener('click', () => {");
+  assert.ok(at > 0, 'the handler is where it was');
+  const src = html.slice(at, html.indexOf('\n});', at));
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  assert.doesNotMatch(code, /location\s*\.|location\s*=/, 'the player tab is never navigated');
+  assert.doesNotMatch(code, /window\.open\(/, 'no window.open: its null is the spec, not a block');
+  assert.doesNotMatch(code, /\bawait\b/, 'nothing awaited before the click — the gesture must still be on the stack');
+  assert.match(code, /if \(IS_MAC\)\{\s*const a = document\.createElement\('a'\);\s*a\.href = 'mac\.html'; a\.target = '_blank'; a\.rel = 'noopener';[\s\S]*?document\.body\.appendChild\(a\);\s*a\.click\(\);\s*a\.remove\(\);\s*return;\s*\}/,
+    'an anchor, target=_blank rel=noopener, appended, clicked and removed — the promo card\'s own pattern');
+  // the PWA branch and the shell's exclusions are untouched
+  assert.match(code, /if \(!deferredInstall\) return;\s*deferredInstall\.prompt\(\);/);
+  assert.match(html, /const IS_MAC = !IS_IOS && !IS_NATIVE && /);
+  assert.match(html, /if \(IS_NATIVE\) return;\s*\/\/ the shell IS the install/);
+});
 test('stageGrid: a row is what a stage is, until a row becomes a slit', () => {
   assert.deepEqual(S.stageGrid(1), { cols: 1, rows: 1 });
   assert.deepEqual(S.stageGrid(3), { cols: 3, rows: 1 }, 'three TVs behind a booth is a row');
