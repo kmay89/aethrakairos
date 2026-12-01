@@ -353,7 +353,7 @@ _KEY_PROFILES = ((_KK_MAJOR, _KK_MINOR), (_TP_MAJOR, _TP_MINOR), (_AS_MAJOR, _AS
 # KEY_VERSION stamps the key fields alone (mix.kv): the detector can be rebuilt
 # without invalidating the beat grid, the regions and the structure, which are
 # the expensive part of a mix block and did not change.
-KEY_VERSION = 2      # v2: tuning-corrected 2.7 Hz chroma, log compression, Pearson, profile ensemble
+KEY_VERSION = 3      # v3: power summed per note, no log (v2's log leaned a fifth up); v2: tuning-corrected 2.7 Hz chroma, Pearson, profile ensemble
 
 
 def key_chroma(mono, sr):
@@ -366,10 +366,21 @@ def key_chroma(mono, sr):
     This one is built for the job: an 8192-point window at 22.05 kHz (2.7 Hz
     bins, finer than a semitone from the lowest note used), the band 65–2500 Hz
     where the harmony lives, a tuning estimate so a record mastered 20 cents
-    flat still votes for its own notes, log compression so the bass pedal does
-    not outvote the chord, and per-frame normalisation so the loudest section
-    does not own the vote. Returns (chroma[12] summing to 1, tuning offset in
-    semitones) or (None, 0) with no usable signal."""
+    flat still votes for its own notes, and per-frame normalisation so the
+    loudest section does not own the vote. Returns (chroma[12] summing to 1,
+    tuning offset in semitones) or (None, 0) with no usable signal.
+
+    Each NOTE (MIDI 36–87) is its bins' power summed and square-rooted — an
+    amplitude — and a pitch class is the sum of its notes. v2 log-compressed
+    every bin instead, which lifted each note's quiet 3rd harmonic (a fifth up)
+    toward its fundamental: the tonic fed the dominant, the dominant fed the
+    second, and the profile slid a fifth up: on the held-out key bench
+    (tests/test_pipeline.py) v2 read 92 of 144 exactly and 27 a fifth up,
+    and the mix fixture's E minor read 9B. Summed power keeps a fundamental
+    above its overtones: 140 of 144 exact, 4 a fifth up. Subtracting fixed
+    3rd/5th-harmonic fractions (they delete real octave-plus-fifth voicings),
+    a wider band and a bass tie-break (a tuned 808 hijacks it) were all
+    tried and measured worse or no better, so they are not here."""
     if sr != 22050:
         mono = resample_poly(mono, sr, 22050)
         sr = 22050
@@ -396,11 +407,11 @@ def key_chroma(mono, sr):
         score = float((w * np.exp(-(d * d) / (2 * 0.12 * 0.12))).sum())
         if score > best:
             best, offset = score, float(off)
-    pc = np.round(midi - offset).astype(int) % 12
-    comp = np.log1p(mag * 20.0)
-    chroma_f = np.zeros((comp.shape[0], 12))
-    for k in range(12):
-        chroma_f[:, k] = comp[:, pc == k].sum(axis=1)
+    note = np.round(midi - offset).astype(int)
+    power = mag * mag
+    chroma_f = np.zeros((power.shape[0], 12))
+    for m in np.unique(note):                       # each note: sqrt of its bins' summed power
+        chroma_f[:, m % 12] += np.sqrt(power[:, note == m].sum(axis=1))
     rows = chroma_f.sum(axis=1)
     keep = rows > np.percentile(rows, 15)          # drop near-silent frames
     if not keep.any():
@@ -738,13 +749,20 @@ def extract_mix(mono, sr, spec=None, freqs=None, flux=None):
 def band_env(spec, freqs, flux, sr, hz=12.0):
     """The SCORE — per-track band envelopes for platforms whose audio path
     cannot be analysed live (iOS routes the decks straight to the speaker;
-    an AnalyserNode there hears nothing). Four voices at 12 Hz, each
+    an AnalyserNode there hears nothing). Four voices at ~12 Hz, each
     normalized per track (95th percentile) and quantized to one digit —
     a 4-minute track is ~4 KB raw and gzips to a few hundred bytes:
       b  bass < 150 Hz   ·  m  mid 150–2000 Hz  ·  t  treble 2–8 kHz
       o  onset punch (SuperFlux — the hits themselves)
     The player samples these at currentTime and runs the SAME feature math
-    it runs on a live spectrum — the eye gets the truth either way."""
+    it runs on a live spectrum — the eye gets the truth either way.
+
+    `hz` is only the target: a step is a whole number of STFT frames, so at
+    44.1 kHz it is 7 hops of 512 and the score really runs at fps/7 =
+    12.3047 Hz. That real rate is what `hz` in the output says. It used to
+    say the target, 12, and every reader (the web's t·hz, tvOS, the coarse
+    waveform) placed step i at i/12 s — 2.5 % slow, so the visuals and the
+    waveform ran 0.5 s late at 20 s and 3.4 s late at 140 s."""
     fps = sr / HOP
     step = max(1, int(round(fps / hz)))
     out = {}
@@ -767,7 +785,7 @@ def band_env(spec, freqs, flux, sr, hz=12.0):
     ref = np.percentile(steps, 95) + 1e-12
     out["o"] = "".join(str(v) for v in
                        np.clip(steps / ref * 9.49, 0, 9).astype(int))
-    out["hz"] = hz
+    out["hz"] = round(fps / step, 4)    # the rate the steps really have (see above)
     return out
 
 
@@ -813,6 +831,50 @@ def extract_mix_file(path):
     return extract_mix(mono, sr)
 
 
+def catalog_bpm(raw):
+    """features.bpm — the tempo the journey solvers and tvOS plan by.
+
+    The raw `bpm` is the autocorrelation guess; the mix block's is the tempo
+    of the grid fitted to every beat of the record, which is what a mix
+    actually locks to. They disagreed on 25 of 134 beat-stable records — by
+    4:3 or 3:2 where the autocorrelation took a three-beat lag, or in the
+    first decimal — so the solvers planned journeys by a tempo the record
+    does not have. Rules:
+      · a beat-stable grid (mixable >= 0.5) wins, folded into 70–180; when it
+        sits an octave from the raw tempo it is moved into the raw tempo's
+        octave instead (the fold alone would flip a 150 to 75 for the solvers,
+        which is a choice of counting, not a disagreement);
+      · an unstable record whose raw tempo is 4:3, 3:4, 3:2 or 2:3 of its grid
+        (within 3 %) takes the folded grid — the same three-beat-lag fault;
+      · otherwise the raw tempo stands (0 stays the solvers' wildcard)."""
+    ac = float(raw.get("bpm") or 0.0)
+    mix = raw.get("mix") if isinstance(raw.get("mix"), dict) else {}
+    try:
+        grid_bpm = float(mix.get("bpm") or 0.0)
+    except (TypeError, ValueError):
+        grid_bpm = 0.0
+    if not (grid_bpm > 0) or "grid" not in mix:
+        return ac
+    g = grid_bpm
+    while g < BPM_LO:
+        g *= 2
+    while g > BPM_HI:
+        g /= 2
+
+    def near(ratio, target):
+        return abs(ratio / target - 1) <= 0.03
+
+    if float(mix.get("mixable") or 0.0) >= 0.5:
+        if ac > 0:
+            for octave in (2.0, 0.5):
+                if near(ac / g, octave):
+                    return round(g * octave, 1)
+        return round(g, 1)
+    if ac > 0 and any(near(ac / g, r) for r in (4 / 3, 3 / 4, 3 / 2, 2 / 3)):
+        return round(g, 1)
+    return ac
+
+
 def normalize_catalog(raw_list):
     """Catalog-wide 0–1 scaling, recomputed every build (robust 5–95 pct).
     Input: list of raw dicts. Output: list of catalog feature dicts
@@ -848,7 +910,7 @@ def normalize_catalog(raw_list):
             "atmospheric": float(air_s[i]),
         })
         out.append({
-            "bpm": r["bpm"],
+            "bpm": catalog_bpm(r),                 # the grid's tempo where the grid is sound
             "energy": round(float(energy[i]), 3),
             "brightness": round(float(brightness[i]), 3),
             "entropy": round(float(min(max(r["entropy"], 0.0), 1.0)), 3),
