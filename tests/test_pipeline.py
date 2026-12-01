@@ -1089,6 +1089,23 @@ class TestShippedCatalog(unittest.TestCase):
                 for k in ("energy", "brightness", "entropy", "onsets"):
                     self.assertIn(k, t["features"])
 
+    def test_the_shipped_data_is_what_the_current_pipeline_says(self):
+        # the score's label is the rate its steps have (tools/migrate_env_bpm.py:
+        # labelled 12, the light ran seconds late), every key was read by the
+        # current detector (tools/rekey.py), and the tempo the journey solvers
+        # plan by is the grid's where the grid is sound — catalog_bpm leaves
+        # the shipped value where it is
+        for al in self.cat["albums"]:
+            for t in al["tracks"]:
+                name = f"{al['tag']}/{t['file']}"
+                env = t["env"]
+                self.assertEqual(env["hz"], 12.3047, name)
+                for k in ("b", "m", "t", "o"):
+                    self.assertLessEqual(abs(len(env[k]) - t["duration"] * env["hz"]), 3, f"{name}: {k}")
+                self.assertEqual(t["mix"]["kv"], ft.KEY_VERSION, name)
+                bpm = t["features"]["bpm"]
+                self.assertEqual(ft.catalog_bpm({"bpm": bpm, "mix": t["mix"]}), bpm, name)
+
     def test_every_shipped_record_carries_a_gain_inside_the_law(self):
         # the per-record loudness gain the player applies: present, bounded,
         # and never a boost past +6 or a cut past -12 (ftmod.track_gain)
