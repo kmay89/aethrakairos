@@ -7732,6 +7732,16 @@ function stageOffset(prev, sentAt, now){
 function updateOfferKey(running, target){
   return String(running || '?') + '>' + String(target || '?');
 }
+/* WHERE AN OFFER CAME FROM, once a second claim arrives. A waiting worker
+   used to be sticky for good: once 'worker', always 'worker'. Then a sibling
+   tab applied it — or a tab opened after the deploy handed it over quietly at
+   launch — and this tab heard 'claim', verified a newer shell, and still wore
+   'worker' with nothing waiting: ready() false, the badge dead, and the only
+   way forward a manual reload. 'worker' outranks a later claim only while a
+   worker really is waiting; otherwise the newer claim names the offer. */
+function offerSource(prev, next, waiting){
+  return (prev === 'worker' && waiting) ? 'worker' : next;
+}
 /* NEWS SINCE — which changelog entries are newer than the running build.
    Entries come newest-first; walk until the running build appears (exclusive).
 
@@ -27862,7 +27872,7 @@ function alreadyApplied(source){
 }
 /* raise the card. Everything above decides WHETHER; this only does it. */
 function raiseOffer(source, build, print){
-  if (source) UPDATE.source = UPDATE.source === 'worker' ? 'worker' : source;
+  if (source) UPDATE.source = offerSource(UPDATE.source, source, !!(swReg && swReg.waiting));
   if (build) UPDATE.newBuild = build;
   UPDATE.key = updateOfferKey(MB8_BUILD, print || build || source);
   /* A SWAP THAT IS ABOUT TO HAPPEN ANYWAY IS NOT ANNOUNCED. An idle page — the

@@ -88,7 +88,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' CREATURE_FORMS, creatureGenome, creatureSeed, BARKLEY, BARKLEY_REGIMES, barkleyStep,' +
   ' EIGEN, EIGEN_LESSONS, eigenDot, eigenTql2, eigenLanczos, eigenSolve, eigenOccupation, eigenTimeUnit,' +
   ' colorScheme, schemeChord, warmTilt, actWarmth, ACT_WARMTH, WARM_MAX_DEG,' +
-  ' UP_EST, updateProgress, updateEstimate, updateWatchdogStep,' +
+  ' UP_EST, updateProgress, updateEstimate, updateWatchdogStep, offerSource,' +
   ' UP_SNOOZE_MS, UP_NAG_CAP, UP_APPLY_CAP, UP_QUIET_MS, updateReminder, ACT_CAP, activityPush, activityAgo,' +
   ' SKINS, skinResolve, skinHexRgb, skinCss,' +
   ' WARM_HUES, warmHue, warmBlend, WARM_PULL, warmDeal, togetherness, warmSpark, beatGrace, SCENE_SIGS, sceneSig,' +
@@ -5262,6 +5262,24 @@ test('updateOfferKey: two claims about the same swap are one string', () => {
     'the build we are running is half of what an offer IS');
   assert.notEqual(S.updateOfferKey('aaaa', 'bbbb'), S.updateOfferKey('aaaa', 'cccc'));
   assert.equal(typeof S.updateOfferKey(null, undefined), 'string', 'garbage still keys');
+});
+test('offerSource: a worker offer outranks a later claim only while a worker really waits', () => {
+  /* a sibling's tap — or a tab opened after the deploy, handing the worker over
+     quietly at launch — left this tab on 'worker' with nothing waiting: ready()
+     false, the badge dead, the verified shell unreachable but by a reload */
+  assert.equal(S.offerSource('worker', 'shell', true), 'worker', 'still waiting: the worker is the swap');
+  assert.equal(S.offerSource('worker', 'shell', false), 'shell', 'handed over elsewhere: the shell names it');
+  assert.equal(S.offerSource('worker', 'worker', false), 'worker');
+  for (const prev of ['', 'shell', 'native', undefined])
+    for (const w of [true, false])
+      assert.equal(S.offerSource(prev, 'shell', w), 'shell', 'only a worker is sticky: ' + prev + '/' + w);
+  assert.equal(S.offerSource('', 'worker', true), 'worker');
+  // raiseOffer asks it with the live registration, and repaints after
+  const ro = html.slice(html.indexOf('function raiseOffer(source, build, print){'), html.indexOf('function maybeAutoApply(){'));
+  assert.match(ro, /if \(source\) UPDATE\.source = offerSource\(UPDATE\.source, source, !!\(swReg && swReg\.waiting\)\);/);
+  assert.match(ro, /UPDATE\.paint\(\);\s*\}\s*$/, 'the dot comes back: raiseOffer still ends in a repaint');
+  // offline, a parked worker is still offered by name only while it truly waits
+  assert.match(html, /if \(source === 'worker' && swReg && swReg\.waiting\s*&& updateOfferKey\(MB8_BUILD, 'worker'\) !== UPDATE\.tried\) raiseOffer\('worker', '', ''\);/);
 });
 
 // ------------------------------------------------ update progress + watchdog
