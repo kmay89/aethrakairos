@@ -296,6 +296,24 @@ class TestFeatures(unittest.TestCase):
         self.assertLess(normd[0]["brightness"], normd[-1]["brightness"])
         self.assertTrue(all(0 <= f["energy"] <= 1 for f in normd))
 
+    def test_catalog_bpm_is_the_grids_tempo_where_the_grid_is_sound(self):
+        def mix(bpm, mixable):
+            return {"bpm": bpm, "grid": 0.5, "mixable": mixable}
+        cb = lambda ac, m: ft.catalog_bpm({"bpm": ac, "mix": m})
+        self.assertEqual(cb(119.8, mix(120.006, 0.66)), 120.0, "a stable grid's precision")
+        self.assertEqual(cb(83.8, mix(62.915, 0.68)), 125.8, "a stable grid, folded, beats a 2:3 guess")
+        self.assertEqual(cb(150.2, mix(75.05, 0.8)), 150.1, "an octave apart: the grid, in the guess's octave")
+        self.assertEqual(cb(0.0, mix(128.017, 0.56)), 128.0, "quantum-jukebox-1: no guess, a sound grid")
+        self.assertEqual(cb(170.4, mix(128.011, 0.34)), 128.0, "unstable, 4:3 off: the three-beat lag")
+        self.assertEqual(cb(145.7, mix(97.683, 0.14)), 97.7, "unstable, 3:2 off")
+        self.assertEqual(cb(140.0, mix(100.0, 0.2)), 140.0, "unstable and unrelated: the guess stands")
+        self.assertEqual(cb(0.0, mix(100.0, 0.2)), 0.0, "and 0 stays the wildcard")
+        self.assertEqual(cb(124.5, None), 124.5, "no mix block: the guess")
+        self.assertEqual(cb(124.5, {"v": 2, "mixable": 0.0}), 124.5, "no grid: the guess")
+        raws = [{"lufs": -14, "dynamics": 5, "centroid": 900, "entropy": 0.5, "onset_rate": 2,
+                 "bpm": 170.4, "mix": mix(128.011, 0.34)}] * 2
+        self.assertEqual(ft.normalize_catalog(raws)[0]["bpm"], 128.0, "normalize_catalog emits it")
+
 
 # ---------------------------------------------------------------- the meter
 
@@ -413,6 +431,121 @@ def synth_beat_track(bpm, dur=20.0, sr=44100, offset=0.5, key_pcs=None):
     return 0.85 * x / (np.abs(x).max() + 1e-9)
 
 
+# The KEY BENCH. Held out: none of this material was used to choose the
+# detector, only to judge it. 24 keys x 6 pieces — the tonic triad bare and
+# over drums, and four progressions (the I-ii-V-I cadence; I-IV-V-I and
+# I-vi-IV-V with the tonic held longest; a cadence over drums and a bass
+# line; minor keys take the harmonic minor's major V) — each in one of five
+# timbres (1/k, 1/k², a stiff-string piano at 1/k^1.5, a detuned pad, a
+# lowpassed saw), cycled so no key is judged in one sound only.
+
+KEY_SR = 22050
+KEY_TIMBRES = ("1/k", "1/k2", "piano", "pad", "saw")
+_MAJ = {"I": (0, 4, 7), "ii": (2, 5, 9), "IV": (5, 9, 0), "V": (7, 11, 2), "vi": (9, 0, 4)}
+_MIN = {"I": (0, 3, 7), "ii": (2, 5, 8), "IV": (5, 8, 0), "V": (7, 11, 2), "vi": (8, 0, 3)}   # i ii° iv V VI
+KEY_PIECES = (
+    ("triad",            (("I", 1),),                                   False, False),
+    ("triad + drums",    (("I", 1),),                                   True,  False),
+    ("I-ii-V-I",         (("I", 1), ("ii", 1), ("V", 1), ("I", 1)),     False, False),
+    ("I-IV-V-I, tonic held", (("I", 3), ("IV", 1), ("V", 1), ("I", 3)), False, True),
+    ("I-vi-IV-V, tonic held", (("I", 3), ("vi", 1), ("IV", 1), ("V", 1)), True, False),
+    ("I-ii-V-I + drums + bass", (("I", 2), ("ii", 1), ("V", 1), ("I", 2)), True, True),
+)
+
+
+def _key_note(f0, n, timbre, rng, sr=KEY_SR):
+    t = (np.arange(n) / sr).astype(np.float32)
+    if timbre == "pad":                                # three detuned voices, soft partials, slow swell
+        x = sum(np.sin(2 * np.pi * f0 * (1 + d) * k * t + rng.uniform(0, 6.3)) / (k * k)
+                for d in (-0.006, 0.0, 0.007) for k in range(1, 6)) / 3
+        return x * np.minimum(1.0, t / 0.4)
+    x = np.zeros(n, dtype=np.float32)
+    for k in range(1, 40):
+        fk = f0 * k * (np.sqrt(1 + 0.0004 * k * k) if timbre == "piano" else 1.0)
+        if fk > 2600:                                 # the chroma reads 65–2500 Hz
+            break
+        a = {"1/k": 1 / k, "1/k2": 1 / k ** 2, "piano": 1 / k ** 1.5,
+             "saw": (1 / k) / np.sqrt(1 + (fk / 1200.0) ** 4)}[timbre]
+        x += a * np.sin(2 * np.pi * fk * t + rng.uniform(0, 6.3))
+    return x * np.exp(-t / 1.5) if timbre == "piano" else x
+
+
+def _key_drums(n, rng, sr=KEY_SR, bpm=124.0):
+    x = np.zeros(n)
+    spb = int(sr * 60 / bpm)
+    ln = int(0.25 * sr)
+    tt = np.arange(ln) / sr
+    kick = np.sin(2 * np.pi * np.cumsum(45 + 90 * np.exp(-tt / 0.03)) / sr) * np.exp(-tt / 0.08)
+    hat = np.diff(rng.standard_normal(ln // 5 + 1)) * np.exp(-np.arange(ln // 5) / (0.01 * sr))
+    for i in range(0, n, spb):
+        x[i:i + ln] += kick[:n - i]
+        j = i + spb // 2
+        if j < n:
+            x[j:j + len(hat)] += 0.15 * hat[:n - j]
+    return x
+
+
+def synth_key_piece(tonic, minor, piece, timbre, seed, dur=4.0, sr=KEY_SR):
+    _, chords, drums, bass = KEY_PIECES[piece]
+    table = _MIN if minor else _MAJ
+    rng = np.random.default_rng(seed)
+    n = int(dur * sr)
+    x = np.zeros(n)
+    total = sum(w for _, w in chords)
+    at = 0
+    for i, (deg, w) in enumerate(chords):
+        seg = n - at if i == len(chords) - 1 else int(n * w / total)
+        pcs = table[deg]
+        for pc in pcs:                                  # close voicing, G3 up to F#4
+            m = 55 + (tonic + pc - 55) % 12
+            x[at:at + seg] += rng.uniform(0.8, 1.2) * _key_note(440 * 2 ** ((m - 69) / 12), seg, timbre, rng)
+        root = 43 + (tonic + pcs[0] - 43) % 12          # the root an octave down
+        x[at:at + seg] += 0.6 * _key_note(440 * 2 ** ((root - 69) / 12), seg, timbre, rng)
+        if bass:                                        # a bass line on the root, C2..B2
+            b = 36 + (tonic + pcs[0]) % 12
+            x[at:at + seg] += 0.9 * _key_note(440 * 2 ** ((b - 69) / 12), seg, "1/k2", rng)
+        at += seg
+    x /= np.abs(x).max() + 1e-9
+    if drums:
+        x += 1.2 * _key_drums(n, rng)
+    return 0.8 * x / (np.abs(x).max() + 1e-9)
+
+
+def key_bench():
+    """[(truth camelot, piece name, timbre, samples)] — 24 keys x 6 pieces."""
+    out = []
+    for minor in (False, True):
+        for tonic in range(12):
+            truth = (ft._CAMELOT_MINOR if minor else ft._CAMELOT_MAJOR)[tonic]
+            for p in range(len(KEY_PIECES)):
+                timbre = KEY_TIMBRES[(tonic + p + 3 * minor) % len(KEY_TIMBRES)]
+                seed = 7100 + 100 * minor + 10 * tonic + p
+                out.append((truth, KEY_PIECES[p][0], timbre, synth_key_piece(tonic, minor, p, timbre, seed)))
+    return out
+
+
+def camelot_step(truth, got):
+    """'exact', 'fifth up', 'fifth down', 'relative', 'parallel' or 'other'."""
+    if got == truth:
+        return "exact"
+    if got is None:
+        return "other"
+    nt, lt = int(truth[:-1]), truth[-1]
+    ng, lg = int(got[:-1]), got[-1]
+    if lg == lt and (ng - nt) % 12 == 1:
+        return "fifth up"
+    if lg == lt and (nt - ng) % 12 == 1:
+        return "fifth down"
+    if ng == nt:
+        return "relative"
+    # parallel: same tonic, other mode — major n B ↔ minor (n-3) A
+    if lt == "B" and lg == "A" and (nt - ng) % 12 == 3:
+        return "parallel"
+    if lt == "A" and lg == "B" and (ng - nt) % 12 == 3:
+        return "parallel"
+    return "other"
+
+
 class TestMixAnalysis(unittest.TestCase):
     def _mix(self, samples):
         p = Path(__file__).parent / "_tmp_mix.wav"
@@ -449,6 +582,33 @@ class TestMixAnalysis(unittest.TestCase):
         c_major = self._mix(synth_beat_track(124.0, key_pcs=[3, 7, 10]))    # C, E, G
         self.assertEqual(c_major["key"], "8B", c_major)
 
+    def test_the_held_out_key_bench(self):
+        # v2's log-compressed chroma read 92 of these 144 exactly, 27 of them a
+        # fifth up, and missed 15 of the 48 bare triads; summed power reads 140
+        from collections import Counter
+        got, misses = Counter(), []
+        for truth, piece, timbre, x in key_bench():
+            key, _ = ft.detect_key(x, KEY_SR)
+            step = camelot_step(truth, key)
+            got[step] += 1
+            if step != "exact":
+                misses.append(f"{truth} {piece} ({timbre}) -> {key}")
+            if piece.startswith("triad"):
+                self.assertEqual(key, truth, f"a bare {truth} triad is its own key ({piece}, {timbre})")
+        n = sum(got.values())
+        self.assertEqual(n, 144)
+        self.assertGreaterEqual(got["exact"], 0.85 * n, f"{dict(got)}: {misses}")
+        self.assertLessEqual(got["fifth up"], 0.05 * n, f"the fifth-up lean: {dict(got)}")
+        self.assertLessEqual(got["fifth down"], 0.05 * n, f"{dict(got)}")
+
+    def test_the_mix_fixtures_e_minor_reads_9a(self):
+        # tools/make_mix_fixture.py's deck beta, which tools/mix_acceptance.mjs
+        # needs adjacent (9A) to alpha's 8A: v2 read it a fifth up, 9B
+        x = synth_beat_track(126.0, dur=30.0, key_pcs=[7, 10, 14])        # E G B
+        key, conf = ft.detect_key(x, 44100)
+        self.assertEqual(key, "9A")
+        self.assertGreater(conf, 0.5)
+
     def test_the_piano_rule_beatless_is_unmixable(self):
         t = np.arange(int(16 * 44100)) / 44100
         pad = 0.3 * np.sin(2 * np.pi * 220 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 0.07 * t))
@@ -456,8 +616,9 @@ class TestMixAnalysis(unittest.TestCase):
         self.assertLess(mix["mixable"], 0.5, mix)
 
     def test_the_score_band_envelopes(self):
-        """env: four quantized voices at 4 Hz, sized to the track, with the
-        kick landing in the bass voice and hits in the punch voice."""
+        """env: four quantized voices at the rate `hz` says, sized to the
+        track, with the kick landing in the bass voice and hits in the punch
+        voice."""
         p = Path(__file__).parent / "_tmp_env.wav"
         write_wav(p, synth_beat_track(124.0))
         try:
@@ -469,10 +630,36 @@ class TestMixAnalysis(unittest.TestCase):
         dur = raw["duration"]
         for k in ("b", "m", "t", "o"):
             self.assertIn(k, env)
-            self.assertGreaterEqual(len(env[k]), int(dur * env["hz"]) - 2)
+            # two-sided: the label is the rate the steps have, not a target
+            # (a 12 Hz label on 12.3 Hz steps passed the one-sided check)
+            self.assertLessEqual(abs(len(env[k]) - dur * env["hz"]), 2,
+                                 f"{k}: {len(env[k])} steps for {dur} s at {env['hz']} Hz")
             self.assertTrue(all(c.isdigit() for c in env[k]))
         self.assertEqual(max(env["b"]), "9")      # the kick maxes the bass voice
         self.assertEqual(max(env["o"]), "9")      # and the punch voice sees hits
+
+    def test_the_score_places_a_late_hit_where_it_is_heard(self):
+        # bass bursts every 20 s of a 150 s record, read back the way the
+        # players read the score (step i is at i / hz): labelled 12 Hz, the
+        # 140 s burst read at 143.5 s and the visuals ran 3.4 s late
+        sr, dur = 44100, 150.0
+        t = np.arange(int(dur * sr)) / sr
+        x = 1e-4 * np.random.default_rng(140).standard_normal(len(t))
+        marks = np.arange(20.0, 141.0, 20.0)
+        for m in marks:                                 # 1.5 s of 60 Hz, centred on the mark
+            on = np.abs(t - m) <= 0.75
+            x[on] += 0.8 * np.sin(2 * np.pi * 60 * t[on])
+        spec, freqs = ft.stft_power(x, sr)
+        flux, _ = ft.onset_curve(spec, sr)
+        env = ft.band_env(spec, freqs, flux, sr)
+        hz = env["hz"]
+        self.assertLess(abs(hz - len(env["b"]) / dur), 0.01, f"{hz} Hz against {len(env['b'])} steps in {dur} s")
+        b = np.array([int(c) for c in env["b"]], dtype=float)
+        at = np.arange(len(b)) / hz
+        for m in marks:
+            near = np.abs(at - m) <= 3.0
+            heard = float((at[near] * b[near]).sum() / b[near].sum())
+            self.assertLess(abs(heard - m), 0.1, f"the burst at {m} s reads at {heard:.2f} s")
 
     def test_regions_sit_inside_the_track(self):
         mix = self._mix(synth_beat_track(128.0, dur=30.0))
@@ -848,6 +1035,9 @@ class TestCatalogMix(TmpRepo):
         beaty = [tr for _, tr in self.flat() if "01-x" in tr["file"]][0]
         self.assertGreater(beaty["mix"]["mixable"], 0.5)
         self.assertLess(abs(beaty["mix"]["bpm"] - 126.0) / 126.0, 0.02)
+        # the tempo the journey solvers plan by is the stable grid's (the
+        # autocorrelation reads this record 125.8), not a second opinion
+        self.assertEqual(beaty["features"]["bpm"], round(beaty["mix"]["bpm"], 1))
 
     def test_mixfix_grid_delta_and_pairs_graduate_to_canon(self):
         self.masters({"A": {"01-x.mp3": synth_beat_track(124.0)}})
@@ -1234,6 +1424,23 @@ class TestShippedCatalog(unittest.TestCase):
                 self.assertRegex(t["mix"]["key"], r"^\d{1,2}[AB]$")
                 for k in ("energy", "brightness", "entropy", "onsets"):
                     self.assertIn(k, t["features"])
+
+    def test_the_shipped_data_is_what_the_current_pipeline_says(self):
+        # the score's label is the rate its steps have (tools/migrate_env_bpm.py:
+        # labelled 12, the light ran seconds late), every key was read by the
+        # current detector (tools/rekey.py), and the tempo the journey solvers
+        # plan by is the grid's where the grid is sound — catalog_bpm leaves
+        # the shipped value where it is
+        for al in self.cat["albums"]:
+            for t in al["tracks"]:
+                name = f"{al['tag']}/{t['file']}"
+                env = t["env"]
+                self.assertEqual(env["hz"], 12.3047, name)
+                for k in ("b", "m", "t", "o"):
+                    self.assertLessEqual(abs(len(env[k]) - t["duration"] * env["hz"]), 3, f"{name}: {k}")
+                self.assertEqual(t["mix"]["kv"], ft.KEY_VERSION, name)
+                bpm = t["features"]["bpm"]
+                self.assertEqual(ft.catalog_bpm({"bpm": bpm, "mix": t["mix"]}), bpm, name)
 
     def test_every_shipped_record_carries_a_gain_inside_the_law(self):
         # the per-record loudness gain the player applies: present, bounded,
