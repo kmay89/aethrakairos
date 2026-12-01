@@ -25031,8 +25031,9 @@ function vinylNextLine(t, quant, grid, bpm){
    element plays on underneath, muted while the hand has the record, and it
    is the live edge: `written` is its playhead in tape frames, carried forward
    here between the main thread's clock messages at the deck's own rate.
-   Everything else (the platter, the Hermite read, the speed-following
-   low-pass, the commands) is the very arithmetic the room's tape runs. */
+   Everything else (the platter, the reads above one tape frame per output
+   frame, the speed-following low-pass, the commands) is the very arithmetic
+   the room's tape runs; below it, the tape is read by a sinc (vinylSincRead). */
 const VINYL_SONG_FRAMES = 8e6;      // the tape's budget: 8 M stereo frames of int16, 32 MB
 const VINYL_SONG_MAX_SR = 32000;    // more than this buys nothing a scratch can be heard to need
 const VINYL_SONG_LOW_SR = 24000;    // …and on a phone that reports little memory, this is the ceiling: the decode's float is the peak
@@ -25105,6 +25106,91 @@ function vinylToTape(ch){
   for (let i = 0; i < n; i++){ const v = ch[i] * 32767; o[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
   return o;
 }
+/* THE SONG TAPE'S READ WHERE THE TAPE IS SLOWER THAN THE OUTPUT. A phone
+   presses the tape at 24 kHz, and the four-point Hermite that reads it into
+   a 48 kHz output is too short a filter to take the tape's spectrum copies
+   away: a 10 kHz hi-hat came back with a 14 kHz image only 10 dB down (the
+   metallic edge on every cymbal under the hand), and the band sagged 3 dB by
+   10 kHz. So below one tape frame per output frame the read is a 32-tap
+   windowed sinc: a Kaiser window (β 8) with the cutoff at 0.48 of the
+   tape's rate, flat to 0.40 of it and every image 50 dB down or more there
+   (a cutoff at 0.50 leaves them at −30 dB by 0.45). It is tabulated at 32
+   phases between two frames (each row stored with its step to the next),
+   read by linear interpolation between phases; every row sums to 1 (a still
+   tape reads still), and the window is zero at its ends, so the kernel is
+   continuous from one frame to the next. Faster than the output, Hermite
+   and the air read stay: a sinc there would have to widen with the speed
+   (vinylSongRead). The table is built here, inside the processor, so the
+   worklet and the suite run the same arithmetic. */
+const VINYL_SINC_TAPS = 32, VINYL_SINC_PHASES = 32, VINYL_SINC_BETA = 8, VINYL_SINC_CUT = 0.48;
+function vinylSincTable(){
+  const N = VINYL_SINC_TAPS, P = VINYL_SINC_PHASES, h = N >> 1, b = VINYL_SINC_BETA;
+  // the Kaiser window's Bessel function I0, by its series: forty terms is past a double's precision for β up to 12
+  const bes = z => { let s = 1, t = 1; for (let k = 1; k < 40; k++){ const q = z / (2 * k); t *= q * q; s += t; } return s; };
+  const ib = bes(b) - 1;
+  // P rows of N taps, then each row's step to the next: the last row's next is the next frame's first, one tap along
+  const T = new Float64Array(2 * P * N), row = new Float64Array(N);
+  for (let j = 0; j <= P; j++){
+    let sum = 0;
+    for (let m = 0; m < N; m++){
+      const x = m - (h - 1) - j / P, u = x / h;          // tap m's distance from the head, in frames, and across the window
+      const w = u * u < 1 ? (bes(b * Math.sqrt(1 - u * u)) - 1) / ib : 0;   // (less I0(0): zero at the ends)
+      const z = 2 * Math.PI * VINYL_SINC_CUT * x;
+      row[m] = (z === 0 ? 1 : Math.sin(z) / z) * w; sum += row[m];
+    }
+    for (let m = 0; m < N; m++){
+      const v = row[m] / sum;
+      if (j < P) T[j * N + m] = v;
+      if (j > 0) T[(P + j - 1) * N + m] = v - T[(j - 1) * N + m];
+    }
+  }
+  return T;
+}
+/* BOTH CHANNELS OF THE TAPE at frame p through the sinc table, into o[0]
+   and o[1]: the row at p's phase, stepped toward the next by the phase's
+   fraction, over the 32 frames around p. One kernel for both channels, and
+   the taps summed in pairs on two accumulators: the read's cost is the
+   multiplies, not a 32-long chain of adds. The taps are clamped to the
+   tape's ends, never wrapped — a wrap costs a four-point read one sample, a
+   32-tap read the song's end ringing into its start. */
+function vinylSincRead(L, R, cap, p, T, o){
+  const N = VINYL_SINC_TAPS, P = VINYL_SINC_PHASES;
+  const i0 = Math.floor(p);
+  let f = (p - i0) * P, j = f | 0; if (j >= P) j = P - 1;   // (p − ⌊p⌋ can round to 1)
+  f -= j;
+  const a = j * N, d = (P + j) * N, b = i0 - (N >> 1) + 1;   // the row, its step, and the first tap's frame
+  let l0 = 0, l1 = 0, r0 = 0, r1 = 0;
+  if (b >= 0 && b + N <= cap){
+    for (let m = 0; m < N; m += 2){
+      const c0 = T[a + m] + f * T[d + m], c1 = T[a + m + 1] + f * T[d + m + 1];
+      l0 += c0 * L[b + m]; l1 += c1 * L[b + m + 1]; r0 += c0 * R[b + m]; r1 += c1 * R[b + m + 1];
+    }
+  } else {
+    for (let m = 0; m < N; m += 2){
+      const c0 = T[a + m] + f * T[d + m], c1 = T[a + m + 1] + f * T[d + m + 1];
+      let q0 = b + m, q1 = q0 + 1;
+      if (q0 < 0) q0 = 0; else if (q0 >= cap) q0 = cap - 1;
+      if (q1 < 0) q1 = 0; else if (q1 >= cap) q1 = cap - 1;
+      l0 += c0 * L[q0]; l1 += c1 * L[q1]; r0 += c0 * R[q0]; r1 += c1 * R[q1];
+    }
+  }
+  o[0] = l0 + l1; o[1] = r0 + r1;
+  return o;
+}
+/* THE SONG TAPE at p, both channels into o, the way this block reads it: `x`
+   is the sinc's share — 1 where the tape is slower than the output, 0 where
+   it is faster (Hermite, or the air read above 1.02: K taps `step` apart),
+   and between the two for the VINYL_RAMP_SEC it takes to cross over, so a
+   stroke that crosses one tape frame per output frame never clicks. */
+function vinylSongRead(S, p, x, K, step, o){
+  const L = S.ring[0], R = S.ring[1], cap = S.cap;
+  if (x >= 1) return vinylSincRead(L, R, cap, p, S.sinc, o);
+  const yl = K > 1 ? vinylReadAir(L, cap, p, step, K) : vinylRead(L, cap, p);
+  const yr = K > 1 ? vinylReadAir(R, cap, p, step, K) : vinylRead(R, cap, p);
+  if (x > 0){ vinylSincRead(L, R, cap, p, S.sinc, o); o[0] = yl + (o[0] - yl) * x; o[1] = yr + (o[1] - yr) * x; }
+  else { o[0] = yl; o[1] = yr; }
+  return o;
+}
 function makeVinylSong(sr, L, R, tapeSr){
   const S = makeVinyl(sr, 1e-3);        // the smallest room tape: the song is the tape here
   S.ring = [L, R || L]; S.cap = L.length;
@@ -25114,6 +25200,26 @@ function makeVinylSong(sr, L, R, tapeSr){
   S.k = 1 / 32768;
   S.onAt = -1; S.offAt = -1;            // the hand-over's fade, timed on the context's clock (vinylHandoverAt): -1 is now
   S.held = false;                       // the element has stalled short of the edge: the edge waits for it (vinylSongCommand)
+  S.sinc = vinylSincTable();            // the read below one tape frame per output frame (vinylSincRead)
+  S.yo = new Float64Array(2);           // …where a read leaves its two channels
+  S.sincX = S.step <= 1 ? 1 : 0;        // …and its share of the read right now: it crosses over, never switches
+  return S;
+}
+/* THE HEAD'S SEAT. The sinc reads half its taps ahead of the head, so the
+   head is held that far behind the element's playhead (16 frames: 0.67 ms at
+   24 kHz) whatever the read — the kernel never hears music the element has
+   not played, and a switch of read never moves the head. Engage and rebase
+   seat it there (the shared vinylCommand seats the room's head 3 frames
+   behind its edge), and the finger's place moves with it: left 13 frames
+   ahead of a head the hold will not let reach it, the spring pushed the
+   record against the hold after every rebase. */
+function vinylSongSeat(S){
+  let to = S.written - (VINYL_SINC_TAPS >> 1); if (to < 0) to = 0;
+  const d = to - S.pos;
+  S.pos = to;
+  if (S.handFrom != null) S.handFrom += d;
+  if (S.handTo != null) S.handTo += d;
+  S.handToLast += d;
   return S;
 }
 /* THE CLOCK. The element's playhead, in seconds of song, as the main thread
@@ -25172,16 +25278,19 @@ function vinylSongCommand(S, m, now){
      is heard (vinylHandoverAt). A grab inside a let-go still waiting for its
      moment re-takes a record that is still sounding: no dip, the head crossed
      over to the edge (vinylCommand's engage). */
+  const seat = (m.op === 'engage' && !S.engaged) || (m.op === 'rebase' && S.engaged);
   if (m.op === 'engage' && !S.engaged){ S.onAt = (typeof m.at === 'number' && isFinite(m.at)) ? m.at : -1; S.offAt = -1; }
   if (m.op === 'release' && S.engaged) S.offAt = (typeof m.at === 'number' && isFinite(m.at)) ? m.at : -1;
-  return vinylCommand(S, m, now);
+  vinylCommand(S, m, now);
+  return seat ? vinylSongSeat(S) : S;   // …at the sinc's hold, not the room's (vinylSongSeat)
 }
 /* ONE BLOCK of the song tape. Silence while the platter is not engaged (the
    element is what is heard then), the tape read by the platter while it is,
    with the same VINYL_RAMP_SEC fade either way. The head can never pass the
-   element's playhead: the same law as the room's live edge. */
+   element's playhead: the same law as the room's live edge, held the sinc's
+   half-width behind it (vinylSongSeat). */
 function vinylSongProcess(S, outL, outR, n, now){
-  const cap = S.cap, L = S.ring[0], R = S.ring[1], k = S.k, st = S.step, sr = S.sr;
+  const cap = S.cap, k = S.k, st = S.step, sr = S.sr;
   const adv = S.held ? 0 : st * S.deckRate;          // a stalled element's edge waits for it (vinylSongCommand)
   const w0 = S.written;
   let w = w0 + n * adv; if (w > cap - 3) w = cap - 3;
@@ -25201,27 +25310,31 @@ function vinylSongProcess(S, outL, outR, n, now){
   const lpK = vinylToneK(arT > 1.02 ? arT : (rate < 0 ? -rate : rate), sr);
   const air = (S.air == null ? PLATTER.air : S.air) && arT > 1.02;
   const K = air ? Math.min(8, 2 * Math.ceil(arT)) : 1, stepA = air ? 2 * arT / K : 0;
+  const sinc = arT <= 1, o = S.yo, hold = VINYL_SINC_TAPS >> 1;   // the read: a sinc where the tape is slower than the output (vinylSincRead)
   const sc = S.script;
-  let pos = S.pos, g = S.gain, lpL = S.lpL, lpR = S.lpR, cg = S.cutG;
+  let pos = S.pos, g = S.gain, lpL = S.lpL, lpR = S.lpR, cg = S.cutG, x = S.sincX;
   for (let i = 0; i < n; i++){
     const ri = rd === 0 || i >= h ? rate : r0 + rd * ((i + 1) / h);
     const tt = t0 + i / sr;                     // the hand-over's fade, to the sample (vinylHandoverAt)
     if (S.engaged){ if (g < 1 && tt >= S.onAt){ g += S.gainStep; if (g > 1) g = 1; } }
     else if (g > 0 && tt >= S.offAt){ g -= S.gainStep; if (g < 0) g = 0; }
-    let live = w0 + i * adv - 2; if (live > cap - 3) live = cap - 3;
+    if (sinc){ if (x < 1){ x += S.gainStep; if (x > 1) x = 1; } }   // the reads cross over on the hand-over's own ramp
+    else if (x > 0){ x -= S.gainStep; if (x < 0) x = 0; }
+    let live = w0 + i * adv - hold; if (live > cap - 3 - hold) live = cap - 3 - hold;
     let p = pos; if (p > live) p = live; if (p < 0) p = 0;
-    let yl, yr;
-    if (K > 1){ yl = vinylReadAir(L, cap, p, stepA, K) * k; yr = vinylReadAir(R, cap, p, stepA, K) * k; }
-    else { yl = vinylRead(L, cap, p) * k; yr = vinylRead(R, cap, p) * k; }
+    vinylSongRead(S, p, x, K, stepA, o);
+    let yl = o[0] * k, yr = o[1] * k;
     if (S.snapFrom >= 0){                       // the old head fades out under the new one
-      /* …read where it IS. The tape is the whole song, so an old head past the
-         edge (the edge jumped back under it) is still the music it was
-         playing; clamped to the edge, a backward jump's fade read the new
-         place on both sides and cut — a click. */
+      /* …read where it IS, and the way the new head is read. The tape is the
+         whole song, so an old head past the edge (the edge jumped back under
+         it) is still the music it was playing; clamped to the edge, a
+         backward jump's fade read the new place on both sides and cut — a
+         click. */
       let q = S.snapFrom; if (q > cap - 3) q = cap - 3; if (q < 0) q = 0;
       const u = S.snapU;
-      yl = vinylRead(L, cap, q) * k * (1 - u) + yl * u;
-      yr = vinylRead(R, cap, q) * k * (1 - u) + yr * u;
+      vinylSongRead(S, q, x, K, stepA, o);
+      yl = o[0] * k * (1 - u) + yl * u;
+      yr = o[1] * k * (1 - u) + yr * u;
       S.snapFrom = q + ri * st; S.snapU = u + S.snapStep;
       if (S.snapU >= 1){ S.snapFrom = -1; S.snapU = 0; }
     }
@@ -25236,7 +25349,7 @@ function vinylSongProcess(S, outL, outR, n, now){
     if (pos > live + adv) pos = live + adv; else if (pos < 0) pos = 0;
     if (sc && sc.on && S.script === sc && t0 + (i + 1) / sr >= sc.t0 + sc.steps[sc.i].dur) vinylScriptStep(S, t0 + (i + 1) / sr);
   }
-  S.pos = pos; S.gain = g; S.lpL = lpL; S.lpR = lpR; S.cutG = cg;
+  S.pos = pos; S.gain = g; S.lpL = lpL; S.lpR = lpR; S.cutG = cg; S.sincX = x;
   return S;
 }
 /* THE WORKLET MODULE, written from the functions above so the audio thread
@@ -25302,6 +25415,8 @@ function vinylWorkletSource(){
     '}',
     "registerProcessor('mb8-loop', MB8Loop);",
     // the song tape's processor: no input (the element is not in the graph); the tape arrives by message
+    'const VINYL_SINC_TAPS = ' + VINYL_SINC_TAPS + ', VINYL_SINC_PHASES = ' + VINYL_SINC_PHASES + ', VINYL_SINC_BETA = ' + VINYL_SINC_BETA + ', VINYL_SINC_CUT = ' + VINYL_SINC_CUT + ';',
+    vinylSincTable.toString(), vinylSincRead.toString(), vinylSongRead.toString(), vinylSongSeat.toString(),
     makeVinylSong.toString(), vinylSongCommand.toString(), vinylSongProcess.toString(),
     'class MB8VinylSong extends AudioWorkletProcessor {',
     '  constructor(){ super(); this.S = null; this.n = 0; this.eng = false; this.done = 0;',

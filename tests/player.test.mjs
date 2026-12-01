@@ -103,6 +103,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' WAVE_V, WAVE_HZ, WAVE_SR, WAVE_TILT, WAVE_PLANES, WAVE_MIPS, waveBiquad, wavePct, waveDetail, waveQuant, waveFromEnv, waveRange, waveGrid, waveBeatPos, waveWorkerSource,' +
   ' waveTrailMean, waveTrailMax, waveTilt, waveMip, waveNorm, wavePack, waveLevel, waveRangeAt, waveFoldPeaks, waveOnsets, waveBandColours, waveTiltAt, waveTiltLUT, waveGridStyle, waveDeckTime, waveRateStep, waveClock,' +
   ' VINYL_SONG_FRAMES, vinylSongRate, vinylToTape, makeVinylSong, vinylSongCommand, vinylSongProcess,' +
+  ' VINYL_SINC_TAPS, VINYL_SINC_PHASES, VINYL_SINC_CUT, vinylSincTable, vinylSincRead, vinylSongRead, vinylSongSeat,' +
   ' SYN_TUNING, synSectionAt, synAhead, synFeatAhead, synCue, synSeamGlide, synKeyTerm, synDealSeed, synLookahead,' +
   ' iosMajor, iosGraphAllowed, iosRatesOk, IOS_SAME_TEMPO, IOS_SAME_DRIFT, IOS_SEAM_SEEK, IOS_SEAM_SEEKS, iosSeamPlan, pickOverride, lagOverride, srcClean, crossoverSource,' +
   ' XO_TOL, XO_ACCEPT, XO_SEEKS, crossoverAligned, giveWinner, HIDE_RESOLVE_S, HIDE_RETRY_S, HIDE_TRIES, hideAction, pressGate, stayPutRule,' +
@@ -10836,25 +10837,133 @@ await Promise.all(pending);
     const { outL } = runSong(V, sr / 2, 128, (i, st) => { if (i === 1024) S.vinylSongCommand(st.S, { op: 'engage' }); });
     const j = 1024 + 1024;                                // well past the 6 ms fade
     const f0 = frameOf(outL[j]), f1 = frameOf(outL[j + 2000]);
-    const edge = tsr + j * tsr / sr;
-    assert.ok(Math.abs(f0 - edge) < 8, 'it reads where the element is: frame ' + f0 + ' vs edge ' + edge.toFixed(0));
+    const edge = tsr + j * tsr / sr, hold = S.VINYL_SINC_TAPS >> 1;
+    assert.ok(Math.abs(f0 - (edge - hold)) < 8, 'it reads where the element is, the sinc\'s hold behind it: frame ' + f0 + ' vs edge ' + edge.toFixed(0));
     assert.ok(Math.abs((f1 - f0) - 2000 * tsr / sr) < 1.5, 'at the tape\'s rate, not the output\'s: ' + (f1 - f0));
     assert.ok(Math.abs(outL[1025]) < Math.abs(outL[j]) * 0.2, 'faded in, not stepped');
   });
-  test('song tape: a hand pulled backwards reads the song backwards; the head never passes the playhead', () => {
-    const V = { S: S.makeVinylSong(sr, tape(tsr * 4), null, tsr), vinylSongProcess: S.vinylSongProcess };
-    S.vinylSongCommand(V.S, { op: 'clock', at: 2, rate: 1, hard: true });
+  test('song tape: a hand pulled backwards reads the song backwards; the head never passes the playhead, and rides it the sinc\'s hold behind', () => {
+    // a ramp that never wraps (32000 frames, 1.33 s): the old one wrapped every 32000 frames, below the edge it was checked against, so it could never fail
+    const hold = S.VINYL_SINC_TAPS >> 1;
+    const V = { S: S.makeVinylSong(sr, tape(32000), null, tsr), vinylSongProcess: S.vinylSongProcess };
+    S.vinylSongCommand(V.S, { op: 'clock', at: 0.2, rate: 1, hard: true });
     const { outL } = runSong(V, sr, 128, (i, st) => {
       if (i === 1024) S.vinylSongCommand(st.S, { op: 'engage' });
       if (i === 4096) S.vinylSongCommand(st.S, { op: 'hand', v: -1 });
-      if (i === 24576) S.vinylSongCommand(st.S, { op: 'hand', v: 6 });     // flung forward, at the edge
+      if (i === 12288) S.vinylSongCommand(st.S, { op: 'hand', v: 6 });     // flung forward, onto the edge
     });
-    const a = frameOf(outL[12000]), b = frameOf(outL[16000]);
+    const a = frameOf(outL[6000]), b = frameOf(outL[10000]);
     assert.ok(b < a && Math.abs((a - b) - 4000 * tsr / sr) < 40, 'backwards at about 1x: ' + a + ' -> ' + b);
-    const edgeAt = i => 2 * tsr + i * tsr / sr;
+    const edgeAt = i => 0.2 * tsr + i * tsr / sr;
     let over = 0;
-    for (let i = 24576; i < sr; i += 64) if (frameOf(outL[i]) > edgeAt(i) + 1) over++;
-    assert.equal(over, 0, 'a forward flick lands on the playhead, never past it');
+    for (let i = 2048; i < sr; i += 16) if (frameOf(outL[i]) > edgeAt(i) - hold + 1) over++;
+    assert.equal(over, 0, 'a forward flick lands on the playhead, never past it, nor past the hold the sinc needs ahead of the head');
+    assert.ok(Math.abs(V.S.pos - (V.S.written - hold)) < 1e-6 && frameOf(outL[sr - 1]) > edgeAt(sr - 1) - hold - 4, 'and the head does reach the hold: ' + (V.S.written - V.S.pos).toFixed(2) + ' frames behind the edge');
+  });
+  // the song tape run block by block with the context's clock (now = the block's first frame)
+  const songT = (T, out) => { let now = 0; return { get now(){ return now; }, run(k, R){ for (let j = 0; j < k; j++){ const a = new Float32Array(128), b = new Float32Array(128); S.vinylSongProcess(T, a, b, 128, now); if (out) out.push(...a); if (R) R.push(...b); now += 128 / sr; } } }; };
+  /* ---- P12: the tape read clean — a windowed sinc where the tape is slower than the output ---- */
+  // a tone pressed at `tr`, played engaged at 1x into `or`: its level (dB) and everything else the read added (images, dB under the tone)
+  const songBand = (tr, or, f) => {
+    const t = new Int16Array(Math.round(tr * 1.5));
+    for (let i = 0; i < t.length; i++) t[i] = Math.round(16384 * Math.sin(2 * Math.PI * f * i / tr));
+    const T = S.makeVinylSong(or, t, null, tr), y = [];
+    S.vinylSongCommand(T, { op: 'clock', at: 0.1, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage' });
+    for (let b = 0; b < 100; b++){ const a = new Float32Array(128); S.vinylSongProcess(T, a, new Float32Array(128), 128); if (b >= 32) y.push(...a); }
+    // least squares at the tone's own frequency; the residue is what the read made up
+    const w = 2 * Math.PI * f / or;
+    let cc = 0, ss = 0, cs = 0, yc = 0, ys = 0;
+    for (let i = 0; i < y.length; i++){ const c = Math.cos(w * i), s = Math.sin(w * i); cc += c * c; ss += s * s; cs += c * s; yc += y[i] * c; ys += y[i] * s; }
+    const det = cc * ss - cs * cs, A = (yc * ss - ys * cs) / det, B = (ys * cc - yc * cs) / det;
+    let res = 0, sig = 0;
+    for (let i = 0; i < y.length; i++){ const fit = A * Math.cos(w * i) + B * Math.sin(w * i); res += (y[i] - fit) ** 2; sig += fit * fit; }
+    return { level: 20 * Math.log10(Math.hypot(A, B) / 0.5), image: 10 * Math.log10(res / sig) };
+  };
+  test('song tape: read by a windowed sinc below 1x — flat to 0.40 of the tape\'s rate, every image 50 dB down (a 10 kHz hi-hat came back at 14 kHz, 10 dB down)', () => {
+    for (const [tr, or] of [[24000, 48000], [32000, 48000], [24000, 44100], [32000, 44100]])
+      for (const u of [0.1, 0.25, 0.333, 0.4]){
+        const m = songBand(tr, or, u * tr), tag = tr / 1000 + ' kHz tape into ' + or / 1000 + ' kHz, ' + (u * tr / 1000).toFixed(1) + ' kHz: ';
+        assert.ok(m.level >= -1, tag + 'level ' + m.level.toFixed(2) + ' dB');
+        assert.ok(m.image <= -50, tag + 'images ' + m.image.toFixed(1) + ' dB');
+      }
+    const hh = songBand(24000, 48000, 10000);
+    assert.ok(hh.level > -0.5 && hh.image < -60, 'the hi-hat on a phone\'s tape: ' + hh.level.toFixed(2) + ' dB, images ' + hh.image.toFixed(1) + ' dB (it was -3.2 dB, an image at -10 dB)');
+  });
+  test('song tape: the sinc read — every row sums to 1, it keeps time with the Hermite, it is continuous across a frame, and it clamps at the tape\'s ends', () => {
+    const T = S.vinylSincTable(), N = S.VINYL_SINC_TAPS, P = S.VINYL_SINC_PHASES, o = new Float64Array(2);
+    for (let j = 0; j <= P; j++){
+      let sum = 0; for (let m = 0; m < N; m++) sum += j < P ? T[j * N + m] : T[(P - 1) * N + m] + T[(2 * P - 1) * N + m];
+      assert.ok(Math.abs(sum - 1) < 1e-12, 'row ' + j + ' sums to ' + sum);
+    }
+    // a line is read exactly by the Hermite: the sinc agrees to a hundredth of a frame at every phase (a kernel off by a tap is a frame out)
+    const line = new Int16Array(4000); for (let i = 0; i < line.length; i++) line[i] = i;
+    let off = 0; for (let p = 100; p < 200; p += 0.0137){ S.vinylSincRead(line, line, 4000, p, T, o); off = Math.max(off, Math.abs(o[0] - S.vinylRead(line, 4000, p))); }
+    assert.ok(off < 0.01, 'in time with the Hermite: ' + off.toFixed(5) + ' frames at worst');
+    // continuous on noise: across a frame, and across a phase
+    const noise = new Int16Array(4000); let z = 7; for (let i = 0; i < noise.length; i++){ z = (z * 1103515245 + 12345) >>> 0; noise[i] = (z / 4294967296 - 0.5) * 20000; }
+    let jump = 0;
+    for (const p of [500, 777, 1000 + 1 / P, 1200 + 17 / P]){ const u = S.vinylSincRead(noise, noise, 4000, p - 1e-9, T, o)[0], v = S.vinylSincRead(noise, noise, 4000, p, T, o)[0]; jump = Math.max(jump, Math.abs(u - v)); }
+    assert.ok(jump < 1e-3, 'continuous across a frame and a phase: ' + jump.toExponential(2));
+    // the ends are held, never wrapped: a tape that is +1000 then -1000 reads +1000 at its start and -1000 at its end
+    const two = new Int16Array(256); for (let i = 0; i < 256; i++) two[i] = i < 128 ? 1000 : -1000;
+    for (const p of [0, 0.5, 3.25]) assert.ok(Math.abs(S.vinylSincRead(two, two, 256, p, T, o)[0] - 1000) < 1e-9, 'start, at ' + p + ': ' + o[0]);
+    for (const p of [255, 254.5, 252.75]) assert.ok(Math.abs(S.vinylSincRead(two, two, 256, p, T, o)[0] + 1000) < 1e-9, 'end, at ' + p + ': ' + o[0]);
+    // and both channels are read by the one kernel
+    S.vinylSincRead(line, noise, 4000, 321.4, T, o);
+    const l = o[0], r = o[1];
+    assert.ok(l === S.vinylSincRead(line, line, 4000, 321.4, T, o)[0] && r === S.vinylSincRead(noise, noise, 4000, 321.4, T, o)[0], 'left is left, right is right');
+  });
+  test('song tape: the sinc and the faster reads cross over on the 6 ms ramp — forward, reverse, a slow drag, a flick: no NaN, no step, no overshoot', () => {
+    const f = 202.5, tone = new Int16Array(tsr * 30);
+    for (let i = 0; i < tone.length; i++) tone[i] = Math.round(16384 * Math.sin(2 * Math.PI * f * i / tsr));
+    const ramp = 1 / (S.VINYL_RAMP_SEC * sr);
+    const strokes = { forward: [[-1, 60], [3, 30], [1, 30]], reverse: [[-3, 30], [-1, 30]], 'a 0.3x drag': [[-1, 40], [0.3, 30], [2.02, 30], [0.3, 30]], 'a 6x flick': [[-1, 60], [6, 20], [1, 30]] };
+    for (const [name, list] of Object.entries(strokes)){
+      const T = S.makeVinylSong(sr, tone, null, tsr), out = [], B = songT(T, out);
+      S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
+      S.vinylSongCommand(T, { op: 'engage', gen: 1 });
+      B.run(20);
+      const i0 = out.length, top = Math.max(...list.map(s => Math.abs(s[0])));
+      let x = T.sincX, dx = 0, dpos = 0, last = T.pos;
+      const crossing = [];                       // the blocks the crossover ran in
+      for (const [v, k] of list){
+        S.vinylSongCommand(T, { op: 'hand', v });
+        for (let j = 0; j < k; j++){
+          const x0 = x; B.run(1); x = T.sincX;
+          dx = Math.max(dx, Math.abs(x - x0)); dpos = Math.max(dpos, Math.abs(T.pos - last)); last = T.pos;
+          if (x !== x0) crossing.push((out.length - i0) / 128 - 1);
+        }
+        const want = Math.abs(v) * T.step <= 1 ? 1 : 0;
+        assert.equal(T.sincX, want, name + ', ' + v + 'x: the read has crossed to ' + (want ? 'the sinc' : 'the faster read'));
+      }
+      const seg = out.slice(i0);
+      assert.ok(seg.every(Number.isFinite), name + ': no NaN');
+      assert.ok(dx <= 128 * ramp + 1e-9 && crossing.length >= 4, name + ': at the fade\'s pace, ' + (dx / ramp).toFixed(1) + ' samples of ramp a block, ' + crossing.length + ' blocks crossing');
+      assert.ok(dpos <= top * T.step * 128 + 1e-6, name + ': the head never jumps at a switch: ' + dpos.toFixed(2) + ' frames a block');
+      // across the crossover and a block either side (the air read's own block-wise steps while a flick slows are not this package's)
+      const bound = 1.2 * 2 * Math.PI * f * top / sr * 0.5 + 0.5 * ramp;
+      let step = 0, peak = 0;
+      for (const b of crossing) for (let i = Math.max(1, (b - 1) * 128); i < Math.min(seg.length, (b + 2) * 128); i++) step = Math.max(step, Math.abs(seg[i] - seg[i - 1]));
+      for (const v of seg) peak = Math.max(peak, Math.abs(v));
+      assert.ok(step < bound, name + ': no step — worst ' + step.toFixed(4) + ' (the tone\'s own ' + bound.toFixed(4) + ')');
+      assert.ok(peak <= 0.5 * 1.001, name + ': no overshoot — peak ' + peak.toFixed(5));
+    }
+  });
+  test('song tape: engage and rebase seat the head at the sinc\'s hold, the finger\'s place with it — a still finger holds a still record', () => {
+    const hold = S.VINYL_SINC_TAPS >> 1, T = S.makeVinylSong(sr, tape(tsr * 30), null, tsr), B = songT(T);
+    S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage', gen: 1 });
+    assert.equal(T.pos, T.written - hold, 'engaged at the hold');
+    B.run(40);
+    S.vinylSongCommand(T, { op: 'grab' }); S.vinylSongCommand(T, { op: 'handAt', x: -0.1 });
+    B.run(60);
+    const gap = T.handTo - T.pos;
+    S.vinylSongCommand(T, { op: 'rebase', at: 12 });
+    assert.ok(T.pos === 12 * tsr - hold && Math.abs((T.handTo - T.pos) - gap) < 1e-9, 'rebased onto the hold, the finger\'s place moved with the head');
+    const p0 = T.pos; let fast = 0;
+    for (let j = 0; j < 60; j++){ B.run(1); fast = Math.max(fast, Math.abs(T.platter.rate)); }
+    assert.ok(fast < 0.005 && Math.abs(T.pos - p0) < 1, 'and the record stays still under the finger: ' + fast.toFixed(4) + 'x at most, ' + (T.pos - p0).toFixed(2) + ' frames (seated at the room\'s 3 frames, the spring pushed it 13 frames against the hold)');
   });
   test('song tape: letting go fades the tape out to silence, the element takes the room back', () => {
     const V = { S: S.makeVinylSong(sr, tape(tsr * 4), null, tsr), vinylSongProcess: S.vinylSongProcess };
@@ -10921,8 +11030,6 @@ await Promise.all(pending);
     assert.match(html, /VINYL\.songVolume\(\);[^\n]*\n\s*applyUserMute\(\);/, 'applyVolume asks');
     assert.match(html, /a\.addEventListener\('volumechange', \(\) => \{ if \(d\.a === a && d\._userMuted && AE\.muted && !a\.muted\) a\.muted = true; \}\);/, 'an element unmuted under the user\'s mute is muted again');
   });
-  // the song tape run block by block with the context's clock (now = the block's first frame)
-  const songT = (T, out) => { let now = 0; return { get now(){ return now; }, run(k, R){ for (let j = 0; j < k; j++){ const a = new Float32Array(128), b = new Float32Array(128); S.vinylSongProcess(T, a, b, 128, now); if (out) out.push(...a); if (R) R.push(...b); now += 128 / sr; } } }; };
   test('song tape: a re-grab during a hold-release rebases onto where the element landed — no jump, no wind-up', () => {
     const T = S.makeVinylSong(sr, tape(tsr * 30), null, tsr), B = songT(T);
     S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
@@ -10936,7 +11043,8 @@ await Promise.all(pending);
     B.run(110);
     const before = { pos: T.pos, to: T.handTo, from: T.handFrom };
     S.vinylSongCommand(T, { op: 'rebase', at: to });          // read at 'seeked'
-    assert.ok(Math.abs(T.pos - to * tsr) <= 3, 'the head is where the element landed: ' + ((T.pos - to * tsr) / tsr * 1000).toFixed(2) + ' ms');
+    const hold = S.VINYL_SINC_TAPS >> 1;
+    assert.ok(Math.abs(T.pos - (to * tsr - hold)) <= 1, 'the head is where the element landed, the sinc\'s hold behind it: ' + ((T.pos - to * tsr) / tsr * 1000).toFixed(2) + ' ms');
     assert.ok(Math.abs((T.handTo - before.to) - (T.pos - before.pos)) < 1e-6 && Math.abs((T.handFrom - before.from) - (T.pos - before.pos)) < 1e-6, 'the finger\'s place moved with it');
     const p0 = T.pos;
     B.run(150);                                                 // 0.4 s: the element plays on, the finger is still
@@ -11097,7 +11205,7 @@ await Promise.all(pending);
     p.port.onmessage({ data: { op: 'clock', at: 1, rate: 1, hard: true } });
     p.port.onmessage({ data: { op: 'engage' } });
     for (let i = 0; i < 8; i++) p.process([], [out]);
-    assert.ok(Math.abs(frameOf(out[0][127]) - (tsr + 8 * 128 * tsr / sr)) < 8, 'it plays the song at the playhead');
+    assert.ok(Math.abs(frameOf(out[0][127]) - (tsr + 8 * 128 * tsr / sr - (S.VINYL_SINC_TAPS >> 1))) < 8, 'it plays the song at the playhead (the sinc\'s hold behind it)');
     p.port.onmessage({ data: { op: 'eject' } });
     // engaged, an eject performs the release's fade first (it used to cut the tape dead), then lets the tape go
     const tail = []; for (let i = 0; i < 4; i++){ p.process([], [out]); tail.push(...out[0]); }
@@ -11122,6 +11230,24 @@ await Promise.all(pending);
     assert.ok(heard.slice(h0, k0 - 1).every(v => v > 0.7), 'the tape plays on to its moment');
     let st2 = 0; for (let i = h0; i < heard.length; i++) st2 = Math.max(st2, Math.abs(heard[i] - heard[i - 1]));
     assert.ok(st2 < 0.01 && heard.slice(-128).every(v => v === 0) && q.S === null, 'then fades out and is let go: worst step ' + st2.toFixed(4));
+    /* THE PROCESSOR IS THE SUITE'S ARITHMETIC, to the sample: the sinc at 1×,
+       a flick through the crossover onto the air read, and a drag back */
+    const reg3 = {}, f9 = new Int16Array(tsr * 4);
+    for (let i = 0; i < f9.length; i++) f9[i] = Math.round(12000 * Math.sin(2 * Math.PI * 9000 * i / tsr) + 4000 * Math.sin(2 * Math.PI * 311 * i / tsr));
+    new Function('AudioWorkletProcessor', 'registerProcessor', 'sampleRate', 'currentTime', src)(AWP, (n, c) => { reg3[n] = c; }, sr, 0);
+    const w = new reg3['mb8-vinyl-song'](), T = S.makeVinylSong(sr, f9, null, tsr), ow = [new Float32Array(128), new Float32Array(128)];
+    const both = m => { w.port.onmessage({ data: m }); S.vinylSongCommand(T, m, 0); };
+    w.port.onmessage({ data: { op: 'tape', L: f9, R: null, sr: tsr } });
+    both({ op: 'clock', at: 2, rate: 1, hard: true }); both({ op: 'engage' });
+    let same = 0, all = 0;
+    for (let b = 0; b < 120; b++){
+      if (b === 10) both({ op: 'hand', v: -1 }); if (b === 50) both({ op: 'hand', v: 4 }); if (b === 80) both({ op: 'hand', v: 0.3 });
+      w.process([], [ow]);
+      const a = new Float32Array(128), r = new Float32Array(128);
+      S.vinylSongProcess(T, a, r, 128, 0);
+      for (let i = 0; i < 128; i++){ all++; if (a[i] === ow[0][i] && r[i] === ow[1][i]) same++; }
+    }
+    assert.equal(same, all, 'the worklet plays what the suite tested, sample for sample');
   });
   test('deck processor: a torn-down chain says bye, and the processor lets its rings go and stops running', () => {
     const src = S.vinylWorkletSource();
