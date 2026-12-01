@@ -151,6 +151,116 @@ class TestFingerprint(unittest.TestCase):
         self.assertEqual(r["verdict"], "UNRELATED", r)
 
 
+class TestFingerprintIndex(TmpRepo):
+    """dna/index.json: currency by content. The dates are the fast path; on a
+    mismatch the audio's sha decides, so a fresh clone's checkout dates do
+    not cost 12.5 min of re-fingerprinting."""
+
+    def setUp(self):
+        super().setUp()
+        for i, name in enumerate(("a/01-x.mp3", "a/02-y.mp3", "b/01-z.mp3")):
+            write_wav(Path("audio") / name, synth_track(300 + i, dur=6.0))
+        self.made = []
+        self._orig = fp.fingerprint_file
+        fp.fingerprint_file = lambda p: self.made.append(Path(p).name) or self._orig(p)
+
+    def tearDown(self):
+        fp.fingerprint_file = self._orig
+        super().tearDown()
+
+    def index(self, **kw):
+        self.made.clear()
+        return fp.build_index("audio", "dna", verbose=False, **kw)
+
+    def text(self):
+        return Path("dna/index.json").read_text()
+
+    def date(self, path, dt):
+        st = Path(path).stat()
+        os.utime(path, (st.st_atime, st.st_mtime + dt))
+
+    def test_records_each_files_sha(self):
+        self.assertEqual(self.index(), (3, 0, 0))
+        idx = json.loads(self.text())
+        self.assertEqual(idx["fp_version"], fp.FP_VERSION)
+        self.assertEqual(sorted(idx["files"]), ["a/01-x.mp3", "a/02-y.mp3", "b/01-z.mp3"])
+        for rel, rec in idx["files"].items():
+            p = Path("audio") / rel
+            self.assertEqual(rec["sha"], hashlib.sha256(p.read_bytes()).hexdigest())
+            self.assertEqual((rec["size"], rec["mtime_ns"]), (p.stat().st_size, p.stat().st_mtime_ns))
+        self.assertEqual(self.index(), (0, 3, 0))
+
+    def test_audio_dated_forward_stays_current_and_is_redated(self):
+        self.index()
+        before, stamp = self.text(), Path("dna/index.json").stat().st_mtime_ns
+        for p in Path("audio").rglob("*.mp3"):
+            self.date(p, 100)
+        self.assertEqual(self.index(), (0, 3, 0))
+        self.assertEqual(self.made, [])
+        for p in Path("audio").rglob("*.mp3"):
+            f = fp.fp_path_for(p, Path("audio"), Path("dna"))
+            self.assertGreaterEqual(f.stat().st_mtime, p.stat().st_mtime, "re-dated")
+        self.assertEqual(self.text(), before)
+        self.assertEqual(Path("dna/index.json").stat().st_mtime_ns, stamp, "the index is not rewritten")
+
+    def test_a_flipped_byte_is_fingerprinted_again(self):
+        self.index()
+        p = Path("audio/a/02-y.mp3")
+        b = bytearray(p.read_bytes())
+        b[5000] ^= 1
+        p.write_bytes(bytes(b))
+        self.assertEqual(self.index()[0], 1)
+        self.assertEqual(self.made, ["02-y.mp3"])
+        rec = json.loads(self.text())["files"]["a/02-y.mp3"]
+        self.assertEqual(rec["sha"], hashlib.sha256(bytes(b)).hexdigest())
+
+    def test_new_and_vanished_files(self):
+        self.index()
+        write_wav("audio/b/02-new.mp3", synth_track(310, dur=6.0))
+        Path("audio/a/01-x.mp3").unlink()
+        self.assertEqual(self.index(), (1, 2, 1))
+        self.assertEqual(self.made, ["02-new.mp3"])
+        self.assertEqual(sorted(json.loads(self.text())["files"]),
+                         ["a/02-y.mp3", "b/01-z.mp3", "b/02-new.mp3"])
+        self.assertFalse(Path("dna/a/01-x.mp3.fp").exists())
+
+    def test_a_missing_index_is_seeded(self):
+        self.index()
+        before = self.text()
+        Path("dna/index.json").unlink()
+        # fresh-clone dates: every .fp checked out before its audio
+        for f in Path("dna").rglob("*.fp"):
+            self.date(f, -16)
+        known = {"a/01-x.mp3": json.loads(before)["files"]["a/01-x.mp3"]["sha"]}
+        # the catalog names a/01-x's bytes; b/01-z's .fp is no older than its
+        # audio; a/02-y has neither, and is the only one fingerprinted again
+        self.date("dna/b/01-z.mp3.fp", 32)
+        self.assertEqual(self.index(known=known)[0], 1)
+        self.assertEqual(self.made, ["02-y.mp3"])
+        self.assertEqual(self.text(), before, "the same index, by hashing alone")
+        # a .fp that is not a fingerprint is never kept
+        Path("dna/index.json").unlink()
+        Path("dna/b/01-z.mp3.fp").write_bytes(b"junk")
+        self.index(known=known)
+        self.assertEqual(self.made, ["01-z.mp3"])
+        # an unreadable index is absent, not void: seeded again in seconds
+        Path("dna/index.json").write_text("{")
+        self.assertEqual(self.index(), (0, 3, 0))
+
+    def test_a_new_fp_version_voids_every_entry(self):
+        self.index()
+        idx = json.loads(self.text())
+        idx["fp_version"] = "MB8FP1/11025/0.37/0.023/33/300-2000/0"
+        Path("dna/index.json").write_text(json.dumps(idx))
+        self.assertEqual(self.index()[0], 3)
+        self.assertEqual(json.loads(self.text())["fp_version"], fp.FP_VERSION)
+
+    def test_index_refuses_a_missing_audio_tree(self):
+        self.index()
+        self.assertEqual(fp.main(["index", "--audio", "nowhere", "--dna", "dna"]), 2)
+        self.assertEqual(len(list(Path("dna").rglob("*.fp"))), 3, "nothing pruned")
+
+
 # ---------------------------------------------------------------- features
 
 class TestFeatures(unittest.TestCase):
@@ -985,6 +1095,41 @@ class TestDoctor(TmpRepo):
         self.seed()
         for f in Path("dna").rglob("*.fp"):
             f.unlink()
+        self.assertEqual(self.doctor(), 1)
+
+    def test_a_fresh_clone_is_clean_and_its_build_refingerprints_nothing(self):
+        # a checkout dates files by checkout order: every .fp older than its
+        # MP3 read 'stale' and failed the doctor on every fresh clone
+        self.seed()
+        index = Path("dna/index.json").read_text()
+        for f in Path("dna").rglob("*.fp"):
+            st = f.stat()
+            os.utime(f, (st.st_atime, st.st_mtime - 16))
+        self.assertEqual(self.doctor(), 0, "with the committed index")
+        Path("dna/index.json").unlink()
+        self.assertEqual(self.doctor(), 0, "with no index: the catalog's sha names the bytes")
+        calls = []
+        orig = fp.fingerprint_file
+        fp.fingerprint_file = lambda p: calls.append(p) or orig(p)
+        try:
+            self.build()
+        finally:
+            fp.fingerprint_file = orig
+        self.assertEqual(calls, [], "seeded by hashing, not by fingerprinting")
+        self.assertEqual(Path("dna/index.json").read_text(), index)
+        self.assertEqual(self.doctor(), 0)
+
+    def test_fails_on_an_mp3_replaced_without_a_rebuild(self):
+        self.seed()
+        tag, tr = self.flat()[0]
+        write_wav(Path("docs/audio") / tag / tr["file"], synth_track(64))
+        self.assertEqual(self.doctor(), 1)
+
+    def test_fails_when_the_fingerprint_algorithm_moved(self):
+        self.seed()
+        idx = json.loads(Path("dna/index.json").read_text())
+        idx["fp_version"] = "MB8FP1/11025/0.37/0.023/33/300-2000/0"
+        Path("dna/index.json").write_text(json.dumps(idx))
         self.assertEqual(self.doctor(), 1)
 
     def test_fails_on_missing_file(self):

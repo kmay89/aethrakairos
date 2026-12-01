@@ -352,6 +352,14 @@ def load_existing_catalog():
     return cat
 
 
+def catalog_shas(cat):
+    """{album-tag/file: sha256} — what seeds a missing fingerprint index
+    without re-fingerprinting the files whose bytes the catalog names."""
+    return {f"{al.get('tag')}/{tr.get('file')}": tr["sha256"]
+            for al in (cat or {}).get("albums", []) for tr in al.get("tracks", [])
+            if tr.get("sha256")}
+
+
 def existing_by_sha(cat):
     out = {}
     if not cat:
@@ -542,7 +550,8 @@ def build(args):
     # keep the fingerprint index current before gating new material
     if DNA_ROOT.exists() or AUDIO_ROOT.exists():
         AUDIO_ROOT.mkdir(exist_ok=True)
-        fpmod.build_index(AUDIO_ROOT, DNA_ROOT, verbose=False)
+        fpmod.build_index(AUDIO_ROOT, DNA_ROOT, verbose=False,
+                          known=catalog_shas(prior_cat))
 
     albums_out = []
     seen_sha = {}
@@ -834,7 +843,7 @@ def build(args):
     save_cache(cache)
 
     # refresh the fingerprint index so the next run gates against everything
-    fpmod.build_index(AUDIO_ROOT, DNA_ROOT, verbose=False)
+    fpmod.build_index(AUDIO_ROOT, DNA_ROOT, verbose=False, known=catalog_shas(catalog))
 
     n_tracks = len(flat)
     size = CATALOG_PATH.stat().st_size
@@ -952,17 +961,25 @@ def doctor(args):
     if len(shas) == n_tracks and n_tracks:
         ok("no duplicate hashes")
 
-    # fingerprint index currency
+    # fingerprint index currency — build_index's own rule (fp_currency), read
+    # only: dates first, the audio's sha against dna/index.json on a
+    # mismatch. A fresh clone's checkout dates are not staleness; an MP3
+    # replaced on disk without a rebuild still is.
+    files = fpmod.load_index(DNA_ROOT)
     stale = 0
     for al in cat.get("albums", []):
         for tr in al.get("tracks", []):
             audio = AUDIO_ROOT / al.get("tag", "") / tr.get("file", "")
             fp = DNA_ROOT / al.get("tag", "") / (tr.get("file", "") + ".fp")
-            if not fp.exists() or (audio.exists() and
-                                   fp.stat().st_mtime < audio.stat().st_mtime):
+            if not audio.exists():
+                stale += not fp.exists()       # the missing audio is reported above
+                continue
+            rel = f"{al.get('tag', '')}/{tr.get('file', '')}"
+            if fpmod.fp_currency(audio, fp, files, rel, tr.get("sha256"))[0] == "stale":
                 stale += 1
     if stale:
-        bad(f"fingerprint index stale for {stale} track(s) — run fingerprint.py index")
+        bad(f"fingerprint index stale for {stale} track(s) — run "
+            "fingerprint.py index --audio docs/audio")
     else:
         ok("fingerprint index current")
 
