@@ -11,6 +11,11 @@
  * simulates a deploy by rewriting MB8_BUILD (and sw.js's VERSION) on disk, and
  * then checks that a listener who taps Update ends up on the new build.
  *
+ * The origin serves STRONG content-hash ETags and answers If-None-Match with
+ * 304, like a real host: the worker's shell check trusts an unchanged strong
+ * ETag before reading any body, so every deploy here is detected through that
+ * path — a moved ETag — and the un-stamped deploy guards it.
+ *
  * Scenarios (all run by default):
  *   stamped    a normal release — sw.js changes, a new worker waits
  *   unstamped  a deploy that forgot the stamp — only index.html differs, so
@@ -23,9 +28,15 @@
  *              swap already applied must never be offered a second time
  *   idle       a worker installed from a changed sw.js while the shell stayed
  *              put — it carries the running build and must be retired, not sold
- *   sibling    two clients open; ONE applies. The other's waiting worker is
- *              consumed out from under it — the state that used to leave a
- *              dead Update button and a page stranded on old code
+ *   sibling    two clients open; ONE applies. The other — its own named worker
+ *              offer up, mid-set in the booth — has its waiting worker
+ *              consumed out from under it: the state that used to leave a
+ *              dead Update button and a page stranded on old code. It must
+ *              keep a live offer, hold it while the booth is open, and land
+ *              it by itself in the quiet once the booth closes
+ *   handover   the same, by a quieter road: a tab opened AFTER the deploy
+ *              boots on the new shell, finds a waiting worker carrying its own
+ *              build and hands it over silently at launch
  *   later      "Later" is a promise: it must survive a reload, show a badge,
  *              remind once when it expires, and clear when the update lands
  *
@@ -35,6 +46,7 @@ import { chromium } from 'playwright';
 import { createServer } from 'http';
 import { readFileSync, writeFileSync, existsSync, statSync, mkdirSync, cpSync, rmSync } from 'fs';
 import { join, extname } from 'path';
+import { createHash } from 'crypto';
 
 const args = process.argv.slice(2);
 const flag = n => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : null; };
@@ -68,11 +80,17 @@ function site(tag){
     const p = decodeURIComponent(new URL(req.url, 'http://x').pathname);
     const f = join(dir, p === '/' ? 'index.html' : p.slice(1));
     if (!existsSync(f) || statSync(f).isDirectory()){ res.writeHead(404); res.end(); return; }
-    // no-store on the shell: the probe measures the SERVICE WORKER's update
-    // machinery, and an HTTP cache in the way would measure the wrong thing
+    // no-cache on everything: the probe measures the SERVICE WORKER's update
+    // machinery, and an HTTP cache in the way would measure the wrong thing.
+    // A strong ETag of the bytes, and a 304 when it still matches — a real host
+    const body = readFileSync(f);
+    const tag = '"' + createHash('sha1').update(body).digest('hex').slice(0, 20) + '"';
+    if (req.headers['if-none-match'] === tag){
+      res.writeHead(304, { ETag: tag, 'Cache-Control': 'no-cache' }); res.end(); return;
+    }
     res.writeHead(200, { 'Content-Type': MIME[extname(f)] || 'application/octet-stream',
-      'Cache-Control': 'no-cache' });
-    res.end(readFileSync(f));
+      'Cache-Control': 'no-cache', ETag: tag });
+    res.end(body);
   });
   return { dir, server, hits, close(){ server.close(); if (!KEEP) rmSync(dir, { recursive: true, force: true }); } };
 }
@@ -439,35 +457,89 @@ if (want('idle')){
 }
 
 // ------------------------------------------------------------ two clients
+/* the stale tab, mid-set: its offer must come back to life after a sibling's
+ * handover, hold while the booth is open, and land by itself once the booth
+ * closes and the room has been quiet (backdated, as in 'quiet') */
+async function staleTabHolds(P, tag){
+  await P.bringToFront();
+  await P.waitForTimeout(2500);
+  const st = await P.evaluate(() => ({ ready: UPDATE.ready(), source: UPDATE.source,
+    waiting: !!(swReg && swReg.waiting), build: UPDATE.newBuild })).catch(() => null);
+  verdict(`${tag}: the stale tab still has a live offer`, !!st && st.ready && st.source === 'shell',
+    JSON.stringify(st));
+  let navs = 0;
+  P.on('framenavigated', f => { if (f === P.mainFrame()) navs++; });
+  const quiet = () => { UPDATE._lastPlayingAt = Date.now() - 3 * 60 * 1000; UPDATE._lastTouchAt = Date.now() - 2 * 60 * 1000; };
+  await P.evaluate(`(${quiet})(); POWER.set('auto', false); (${quiet})();`);
+  await P.waitForTimeout(11000);                // two 5 s polls, in the quiet, with the booth open
+  const held = await P.evaluate(() => ({ build: MB8_BUILD, verdict: autoApplyVerdict(),
+    booth: BOOTH.open, requested: updateRequested })).catch(() => null);
+  verdict(`${tag}: …held while the booth is open`,
+    !!held && navs === 0 && held.build !== NEW && held.verdict === 'wait' && !held.requested,
+    JSON.stringify(held) + ' · navigations ' + navs);
+  const nav = P.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => null);
+  await P.evaluate(`BOOTH.toggle(false); (${quiet})();`);
+  await nav;
+  await P.waitForFunction('window.__mb8Booted === true', null, { timeout: 25000 }).catch(() => {});
+  const to = await build(P);
+  verdict(`${tag}: …and lands by itself in the quiet once the booth closes`, to === NEW, 'ended on ' + to);
+}
+/* a tab names its own waiting-worker offer, the way a live page does when the
+ * install lands under it — the state the stale-offer bug needed */
+async function namedWorkerOffer(P, tag){
+  await P.evaluate(() => swReg && swReg.update().catch(() => {}));
+  await P.waitForFunction('!!(swReg && swReg.waiting)', null, { timeout: 40000 }).catch(() => {});
+  await P.evaluate(() => { if (UPDATE.source !== 'worker' || !UPDATE.newBuild) offerUpdate('worker', ''); });
+  const ok = await P.waitForFunction(`UPDATE.source === 'worker' && UPDATE.newBuild === '${NEW}'`, null,
+    { timeout: 20000 }).then(() => true).catch(() => false);
+  verdict(`${tag}: the stale tab raised its own named worker offer`, ok,
+    await P.evaluate(() => 'source=' + UPDATE.source + ' newBuild=' + UPDATE.newBuild).catch(() => '?'));
+  await P.evaluate(() => BOOTH.toggle(true));   // mid-set: the booth is open
+}
 if (want('sibling')){
   console.log('\nsibling deploy — one client applies, the other must not be stranded');
   await run('sibling', true, async ({ origin, ctx, dir }) => {
     const A = await ctx.newPage(); await A.goto(origin + '/', { waitUntil: 'domcontentloaded' }); await prep(A);
     await A.waitForFunction('navigator.serviceWorker.controller !== null', null, { timeout: 25000 }).catch(() => {});
     const B = await ctx.newPage(); await B.goto(origin + '/', { waitUntil: 'domcontentloaded' }); await prep(B);
+    await B.waitForFunction('navigator.serviceWorker.controller !== null', null, { timeout: 25000 }).catch(() => {});
     deploy(dir, true);
     await A.evaluate(() => checkForUpdate());
     await A.waitForFunction('UPDATE.ready()', null, { timeout: 30000 }).catch(() => {});
-    // B may not have run its own check; put the offer up the way a live page would
-    await B.evaluate(() => { if (document.getElementById('btnUpdate').hidden) offerUpdate('worker', ''); });
+    await namedWorkerOffer(B, 'sibling');
     // evaluate() can reject as the page navigates out from under it — that IS
     // the swap working, so the throw is the expected case, not a failure
+    await A.bringToFront();
     await A.evaluate(() => applyUpdate()).catch(() => {});
     await A.waitForFunction(`typeof MB8_BUILD === 'string' && MB8_BUILD === '${NEW}'`, null,
       { timeout: 25000 }).catch(() => {});
     verdict('sibling: the client that applied is updated', (await build(A)) === NEW);
-    await B.waitForTimeout(2500);
     // the whole point: B's waiting worker is gone, so B must have noticed that
-    // the shell it is running is now stale
-    verdict('sibling: the other client still has a live offer',
-      await B.evaluate(() => UPDATE.ready()), 'source=' + await B.evaluate(() => UPDATE.source));
-    await B.bringToFront();
-    await B.evaluate(() => document.getElementById('btnUpdate').click()); await B.waitForTimeout(300);
-    await B.evaluate(() => document.getElementById('upNow').click());
-    await B.waitForTimeout(5000);
-    await B.waitForFunction('window.__mb8Booted === true', null, { timeout: 25000 }).catch(() => {});
-    const to = await build(B);
-    verdict('sibling: its tap is not a no-op', to === NEW, 'ended on ' + to);
+    // the shell it is running is now stale — and say so with a live offer
+    await staleTabHolds(B, 'sibling');
+  });
+}
+/* ---------------------------------------------- THE LAUNCH-TIME HANDOVER
+ * Nobody taps anything. The old worker recaches the new shell on its check, so
+ * a tab opened after the deploy boots on the NEW build, finds a waiting worker
+ * carrying that very build, and retires it quietly (shellIsCurrent) — which is
+ * a controllerchange for every older tab, exactly as if a sibling had tapped. */
+if (want('handover')){
+  console.log('\nlaunch-time handover — a tab opened after the deploy hands the worker over quietly');
+  await run('handover', true, async ({ origin, ctx, dir }) => {
+    const A = await ctx.newPage(); await A.goto(origin + '/', { waitUntil: 'domcontentloaded' }); await prep(A);
+    await A.waitForFunction('navigator.serviceWorker.controller !== null', null, { timeout: 25000 }).catch(() => {});
+    deploy(dir, true);
+    await A.evaluate(() => checkForUpdate());     // the old worker recaches the new shell; the new worker installs
+    await A.waitForFunction(`UPDATE.newBuild === '${NEW}'`, null, { timeout: 30000 }).catch(() => {});
+    await namedWorkerOffer(A, 'handover');
+    const C = await ctx.newPage(); await C.goto(origin + '/', { waitUntil: 'domcontentloaded' }); await prep(C);
+    const quietly = await C.waitForFunction("ACTIVITY.list.some(e => /handed over quietly/.test(e.m || ''))", null,
+      { timeout: 40000 }).then(() => true).catch(() => false);
+    verdict('handover: the new tab boots on the new build and retires the worker quietly',
+      quietly && (await build(C)) === NEW, 'C on ' + await build(C) + (quietly ? ' · handed over' : ' · no handover in its log'));
+    await C.close();
+    await staleTabHolds(A, 'handover');
   });
 }
 
