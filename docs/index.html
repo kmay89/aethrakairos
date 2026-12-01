@@ -25181,13 +25181,15 @@ function vinylSincRead(L, R, cap, p, T, o){
    is the sinc's share — 1 where the tape is slower than the output, 0 where
    it is faster (Hermite, or the air read above 1.02: K taps `step` apart),
    and between the two for the VINYL_RAMP_SEC it takes to cross over, so a
-   stroke that crosses one tape frame per output frame never clicks. */
-function vinylSongRead(S, p, x, K, step, o){
-  const L = S.ring[0], R = S.ring[1], cap = S.cap;
-  if (x >= 1) return vinylSincRead(L, R, cap, p, S.sinc, o);
-  const yl = K > 1 ? vinylReadAir(L, cap, p, step, K) : vinylRead(L, cap, p);
-  const yr = K > 1 ? vinylReadAir(R, cap, p, step, K) : vinylRead(R, cap, p);
-  if (x > 0){ vinylSincRead(L, R, cap, p, S.sinc, o); o[0] = yl + (o[0] - yl) * x; o[1] = yr + (o[1] - yr) * x; }
+   stroke that crosses one tape frame per output frame never clicks. (The
+   tape and the table are handed in, not looked up on S at every sample:
+   that cost the air read at 3× a quarter of its time.) */
+function vinylSongRead(L, R, cap, T, p, x, K, step, o){
+  if (x >= 1) return vinylSincRead(L, R, cap, p, T, o);
+  let yl, yr;
+  if (K > 1){ yl = vinylReadAir(L, cap, p, step, K); yr = vinylReadAir(R, cap, p, step, K); }
+  else { yl = vinylRead(L, cap, p); yr = vinylRead(R, cap, p); }
+  if (x > 0){ vinylSincRead(L, R, cap, p, T, o); o[0] = yl + (o[0] - yl) * x; o[1] = yr + (o[1] - yr) * x; }
   else { o[0] = yl; o[1] = yr; }
   return o;
 }
@@ -25290,7 +25292,7 @@ function vinylSongCommand(S, m, now){
    element's playhead: the same law as the room's live edge, held the sinc's
    half-width behind it (vinylSongSeat). */
 function vinylSongProcess(S, outL, outR, n, now){
-  const cap = S.cap, k = S.k, st = S.step, sr = S.sr;
+  const cap = S.cap, L = S.ring[0], R = S.ring[1], T = S.sinc, k = S.k, st = S.step, sr = S.sr;
   const adv = S.held ? 0 : st * S.deckRate;          // a stalled element's edge waits for it (vinylSongCommand)
   const w0 = S.written;
   let w = w0 + n * adv; if (w > cap - 3) w = cap - 3;
@@ -25322,7 +25324,7 @@ function vinylSongProcess(S, outL, outR, n, now){
     else if (x > 0){ x -= S.gainStep; if (x < 0) x = 0; }
     let live = w0 + i * adv - hold; if (live > cap - 3 - hold) live = cap - 3 - hold;
     let p = pos; if (p > live) p = live; if (p < 0) p = 0;
-    vinylSongRead(S, p, x, K, stepA, o);
+    vinylSongRead(L, R, cap, T, p, x, K, stepA, o);
     let yl = o[0] * k, yr = o[1] * k;
     if (S.snapFrom >= 0){                       // the old head fades out under the new one
       /* …read where it IS, and the way the new head is read. The tape is the
@@ -25332,7 +25334,7 @@ function vinylSongProcess(S, outL, outR, n, now){
          click. */
       let q = S.snapFrom; if (q > cap - 3) q = cap - 3; if (q < 0) q = 0;
       const u = S.snapU;
-      vinylSongRead(S, q, x, K, stepA, o);
+      vinylSongRead(L, R, cap, T, q, x, K, stepA, o);
       yl = o[0] * k * (1 - u) + yl * u;
       yr = o[1] * k * (1 - u) + yr * u;
       S.snapFrom = q + ri * st; S.snapU = u + S.snapStep;
