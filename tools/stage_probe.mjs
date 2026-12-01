@@ -1052,6 +1052,12 @@ if (want('install')){
   const MAC_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 '
     + '(KHTML, like Gecko) Version/17.4 Safari/605.1.15';
   const ctx = await browser.newContext({ userAgent: MAC_UA });
+  /* a Mac, in English: the language picker of a first run would sit over the
+   * button and take the real click below */
+  await ctx.addInitScript(() => {
+    try { Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'MacIntel' }); } catch (e){}
+    try { localStorage.setItem('mb8_lang', 'en'); } catch (e){}
+  });
   const { page } = await open(ctx, '/');
   const btn = await page.evaluate(() => {
     const b = document.getElementById('btnInstall');
@@ -1062,14 +1068,41 @@ if (want('install')){
     !!btn && btn.hidden === false, btn ? JSON.stringify(btn) : 'no button');
   verdict('install: and it says what it does', !!btn && /Mac app/i.test(btn.label || ''), btn && btn.label);
 
-  // clicking it opens the download page rather than a web-app prompt
-  const opened = await page.evaluate(() => {
-    let got = '';
-    window.open = u => { got = String(u); return { closed: false }; };
-    document.getElementById('btnInstall').click();
-    return got;
+  /* A REAL CLICK, WITH A SET PLAYING. window.open(…, 'noopener') returns null
+   * by spec, and the handler read that null as "blocked" and navigated the
+   * player itself to mac.html — the set stopped. The stub this used to install
+   * returned a window, so the probe never saw it. Now: a generated tone is
+   * playing, the button is clicked like a hand clicks it, and the player tab
+   * must neither move nor fall silent while exactly one new tab opens. */
+  await page.evaluate(() => {
+    const sr = 22050, n = sr * 30, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
+    const w = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+    w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true);
+    v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.round(Math.sin(i * 2 * Math.PI * 220 / sr) * 3000), true);
+    player.addFiles([new File([b], 'probe-tone.wav', { type: 'audio/wav' })]);
   });
-  verdict('install: it opens the Mac download page', /mac\.html/.test(opened), opened || 'nothing opened');
+  const playing = await page.waitForFunction('player.playing === true', null, { timeout: 15000 })
+    .then(() => true).catch(() => false);
+  let navs = 0;
+  page.on('framenavigated', f => { if (f === page.mainFrame()) navs++; });
+  const tabs = [];
+  ctx.on('page', p => tabs.push(p));
+  let clickErr = '';
+  await page.click('#btnInstall', { timeout: 10000 }).catch(e => { clickErr = String(e.message).split('\n')[0]; });
+  await page.waitForTimeout(3000);
+  for (const t of tabs) await t.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+  const urls = tabs.map(t => new URL(t.url()).pathname);
+  verdict('install: a real click opens the Mac download page in ONE new tab',
+    !clickErr && tabs.length === 1 && urls[0] === '/mac.html', clickErr || (tabs.length + ' tab(s) · ' + urls.join(', ')));
+  const after = await page.evaluate(() => ({ path: location.pathname, playing: player.playing,
+    cur: player.cur })).catch(() => null);
+  verdict('install: the player tab is never navigated',
+    navs === 0 && !!after && after.path === '/', navs + ' navigation(s) · now at ' + (after ? after.path : 'gone'));
+  verdict('install: and the set keeps playing', playing && !!after && after.playing === true,
+    'playing before ' + playing + ' · after ' + (after && after.playing));
+  await ctx.close();                             // a playing page left open starves the next boot
 
   /* AND THE OTHER PLATFORMS KEEP WHAT THEY HAD. A Windows or Android browser
    * has no Mac app to offer, so the button must stay the web-app install and
@@ -1083,7 +1116,7 @@ if (want('install')){
   });
   verdict('install: off a Mac it is still the web-app install, hidden until offered',
     other.hidden === true && /Install/i.test(other.label || ''), JSON.stringify(other));
-  await ctx.close(); await ctx2.close();
+  await ctx2.close();
 }
 
 /* ------------------------------------------------------------------ wire
