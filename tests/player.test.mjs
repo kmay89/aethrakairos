@@ -5281,6 +5281,57 @@ test('offerSource: a worker offer outranks a later claim only while a worker rea
   // offline, a parked worker is still offered by name only while it truly waits
   assert.match(html, /if \(source === 'worker' && swReg && swReg\.waiting\s*&& updateOfferKey\(MB8_BUILD, 'worker'\) !== UPDATE\.tried\) raiseOffer\('worker', '', ''\);/);
 });
+test('sw.js revalidateShell: an equal strong ETag answers before any body is read', async () => {
+  /* every check read the 4 MB shell as two UTF-16 strings plus three tee'd
+     clones just to learn nothing had changed — ~30 MB transient on a phone,
+     even on a 304. The real worker runs here against a stubbed cache and fetch. */
+  const sw = readFileSync(join(root, 'docs/sw.js'), 'utf8');
+  const shell = b => "<!doctype html><script>const MB8_BUILD = '" + b + "';</script>";
+  async function check({ fresh, freshTag, cachedBody, cachedTag, ct = 'text/html; charset=utf-8' }){
+    const n = { text: 0, clone: 0, cancel: 0, put: [], msg: [] };
+    const res = (body, tag, type) => {
+      const r = { ok: true, status: 200,
+        headers: { get: k => ({ 'content-type': type, etag: tag || null })[k.toLowerCase()] ?? null },
+        body: { cancel(){ n.cancel++; return Promise.resolve(); } },
+        clone(){ n.clone++; return res(body, tag, type); },
+        async text(){ n.text++; return body; } };
+      return r;
+    };
+    const store = new Map();
+    if (cachedBody != null) store.set('./index.html', res(cachedBody, cachedTag, 'text/html'));
+    const cache = { match: async u => store.get(u), put: async (u) => { n.put.push(u); } };
+    const ctx = vm.createContext({
+      self: { addEventListener(){}, clients: { matchAll: async () => [{ postMessage: m => n.msg.push(m) }] } },
+      caches: { open: async () => cache, keys: async () => [] },
+      fetch: async () => res(fresh, freshTag, ct), Request: function (u){ this.url = u; },
+      Promise, RegExp, String, console,
+    });
+    vm.runInContext(sw, ctx);
+    await ctx.revalidateShell();
+    return n;
+  }
+  const A = shell('aaaa111111'), B = shell('bbbb222222');
+  let n = await check({ fresh: A, freshTag: '"sha-a"', cachedBody: A, cachedTag: '"sha-a"' });
+  assert.deepEqual([n.text, n.clone, n.put.length, n.msg.length, n.cancel], [0, 0, 0, 0, 1],
+    'same strong ETag: no text(), no clone, no put, no word — the unread body is cancelled');
+  for (const [fresh, cached] of [['W/"sha-a"', 'W/"sha-a"'], ['', ''], ['"sha-a"', ''], ['', '"sha-a"']]){
+    n = await check({ fresh: A, freshTag: fresh, cachedBody: A, cachedTag: cached });
+    assert.deepEqual([n.text, n.put.length, n.msg.length, n.cancel], [2, 0, 0, 0], 'weak or missing ETag: the byte compare, as before (' + fresh + '|' + cached + ')');
+  }
+  n = await check({ fresh: B, freshTag: '"sha-b"', cachedBody: A, cachedTag: '"sha-a"' });
+  assert.deepEqual(n.put, ['./index.html', './'], 'a moved strong ETag recaches');
+  assert.equal(n.msg.length, 1, '…and announces');
+  assert.equal(n.msg[0].type, 'SHELL_FRESH');
+  assert.equal(n.msg[0].build, 'bbbb222222');
+  n = await check({ fresh: B, freshTag: '"sha-a"', cachedBody: A, cachedTag: 'W/"sha-a"' });
+  assert.equal(n.msg.length, 1, 'a weak cached tag never vouches for new bytes');
+  n = await check({ fresh: A, freshTag: '"sha-a"', cachedBody: null });
+  assert.deepEqual([n.put.length, n.msg.length], [2, 0], 'a cold cache is populated quietly — no reference, no verdict');
+  n = await check({ fresh: '<html>captive portal</html>', freshTag: '"x"', cachedBody: A, cachedTag: '"sha-a"' });
+  assert.deepEqual([n.put.length, n.msg.length], [0, 0], 'a page without the build marker is never cached');
+  n = await check({ fresh: A, freshTag: '"sha-a"', cachedBody: A, cachedTag: '"sha-a"', ct: 'application/json' });
+  assert.deepEqual([n.text, n.cancel, n.put.length], [0, 0, 0], 'not html: out before anything');
+});
 
 // ------------------------------------------------ update progress + watchdog
 

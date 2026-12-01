@@ -97,10 +97,23 @@ async function revalidateShell(){
     if (!res || !res.ok) return;
     const ct = res.headers.get('Content-Type') || '';
     if (!/text\/html/i.test(ct)) return;
+    /* THE HOST ALREADY SAID "SAME". Every check — every boot, every
+       navigation, every timer — used to read the whole 4 MB shell as two
+       UTF-16 strings plus three tee'd clones just to learn it had not changed:
+       ~30 MB of transient memory a time on a phone, even when the origin
+       answered 304. A strong ETag (no W/) names exact bytes, so two equal ones
+       are the answer before any body is touched; the unread body is dropped.
+       A weak, missing or different ETag falls through to the byte compare
+       below, every guard intact — a host without ETags behaves as before. */
+    const cached = await cache.match('./index.html');
+    const tagNew = res.headers.get('ETag') || '', tagOld = (cached && cached.headers.get('ETag')) || '';
+    if (tagNew && tagNew === tagOld && !/^W\//i.test(tagNew)){
+      try { if (res.body) Promise.resolve(res.body.cancel()).catch(() => {}); } catch (e){}
+      return;
+    }
     const forRoot = res.clone(), forIndex = res.clone();
     const freshText = await res.text();
     if (!/MB8_BUILD/.test(freshText)) return;          // not our app — never cache it
-    const cached = await cache.match('./index.html');
     const cachedText = cached ? await cached.clone().text() : '';
     if (freshText === cachedText) return;              // current — nothing to say
     await cache.put('./index.html', forIndex);
