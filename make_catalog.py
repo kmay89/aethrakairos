@@ -29,7 +29,8 @@ Usage:
   make_catalog.py doctor [--samples N] [--no-net]
 
 `doctor` is the monthly once-over: schema, mandatory fields, art, duplicate
-hashes, fingerprint-index currency, sampled CORS/Range probes, size budgets.
+hashes, fingerprint-index currency, stems kept against the committed catalog,
+sampled CORS/Range probes, size budgets.
 Nonzero exit on any failure so it can gate publish.sh.
 """
 
@@ -44,6 +45,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import unicodedata
 import urllib.request
 from pathlib import Path
@@ -66,7 +68,18 @@ DNA_ROOT = Path("dna")
 # truth. A few hundred real tracks land near 1 MB; the ceiling below keeps an
 # honest alarm. Past it, the graduation path is per-track score sidecars
 # fetched on play — not fatter catalogs.
-CATALOG_BUDGET_GZ = 1536 * 1024
+# 1792 KB, not 1536: the shipped 267-record catalog is already 1617 KB gzipped
+# — the stems (mix.stems, ~759 KB) and the score (env, ~807 KB) are nearly all
+# of it — and the sidecars wait, because both stages read mix.stems from the
+# catalog itself (the booth's trackStems(), tvOS Catalog.swift). Under the old
+# ceiling the doctor failed the shipped catalog, and publish.sh (set -e)
+# stopped at its step 3 with docs/catalog.json rewritten but uncommitted.
+CATALOG_BUDGET_GZ = 1792 * 1024
+# A cache upgrade is a long run (a v3 cache is ~76 min of refresh_v4 and mix
+# re-tracks for 267 records): while entries change, the cache is written at
+# most this often, so a run that dies resumes where it was instead of
+# starting over.
+CACHE_CHECKPOINT_S = 20.0
 
 
 # ---------------------------------------------------------------- helpers
@@ -219,22 +232,42 @@ def id3_parse(path):
 # ---------------------------------------------------------------- feature cache
 
 def load_cache():
+    """The raw-feature cache. A v3 cache keeps its entries: they lack only
+    v4's instrumentation, and each entry carries its own "v", so
+    raw_features_for upgrades them one at a time (ftmod.refresh_v4) rather
+    than re-extracting the whole catalog. Anything older starts empty."""
     if CACHE_PATH.exists():
         try:
             c = json.loads(CACHE_PATH.read_text())
-            if c.get("v") == ftmod.FEATURES_VERSION:
+            if c.get("v") in (3, ftmod.FEATURES_VERSION) and isinstance(c.get("by_sha"), dict):
+                c["v"] = ftmod.FEATURES_VERSION     # entries say what they hold
                 return c
         except json.JSONDecodeError:
             pass
     return {"v": ftmod.FEATURES_VERSION, "by_sha": {}}
 
 
+def save_cache(cache):
+    """Atomically (temp file, then rename): a run killed mid-write must not
+    leave a torn cache that the next run reads as empty."""
+    tmp = CACHE_PATH.with_name(CACHE_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(cache, indent=0) + "\n")
+    os.replace(tmp, CACHE_PATH)
+
+
 def raw_features_for(sha, path, cache, wizard_features=None):
     """Wizard report → cache → features.py, in that order. Cached raws win.
     Entries cached before the mix engine existed are upgraded in place —
-    one extra decode adds the mix block without recomputing loudness."""
+    one extra decode adds the mix block without recomputing loudness — and
+    so are v3 entries (refresh_v4: the instrumentation, plus the meter when
+    stale), never a full extract."""
     hit = cache["by_sha"].get(sha)
     if hit:
+        if hit.get("v") != ftmod.FEATURES_VERSION:
+            # a v3 entry lacks only the instrumentation: added (and the meter
+            # re-run when stale) without a full extract, then stamped v4 —
+            # the stamp is what lets a killed upgrade resume
+            hit = cache["by_sha"][sha] = ftmod.refresh_v4(path, hit)
         mix = hit.get("mix")
         if not isinstance(mix, dict) or mix.get("v") != ftmod.MIX_VERSION:
             hit["mix"] = ftmod.extract_mix_file(path)
@@ -317,6 +350,14 @@ def load_existing_catalog():
         print(f"  ! existing catalog is schema v{cat.get('version')} — "
               "entries carry over where hashes match")
     return cat
+
+
+def catalog_shas(cat):
+    """{album-tag/file: sha256} — what seeds a missing fingerprint index
+    without re-fingerprinting the files whose bytes the catalog names."""
+    return {f"{al.get('tag')}/{tr.get('file')}": tr["sha256"]
+            for al in (cat or {}).get("albums", []) for tr in al.get("tracks", [])
+            if tr.get("sha256")}
 
 
 def existing_by_sha(cat):
@@ -498,6 +539,7 @@ def build(args):
     sweep_orphans(prior_cat)
     prior = existing_by_sha(prior_cat)
     cache = load_cache()
+    last_save, unsaved = time.monotonic(), False
     mixfix = load_mixfix()
     force_notes = {}
     on_clone = "both" if args.force else args.on_clone
@@ -508,7 +550,8 @@ def build(args):
     # keep the fingerprint index current before gating new material
     if DNA_ROOT.exists() or AUDIO_ROOT.exists():
         AUDIO_ROOT.mkdir(exist_ok=True)
-        fpmod.build_index(AUDIO_ROOT, DNA_ROOT, verbose=False)
+        fpmod.build_index(AUDIO_ROOT, DNA_ROOT, verbose=False,
+                          known=catalog_shas(prior_cat))
 
     albums_out = []
     seen_sha = {}
@@ -655,13 +698,33 @@ def build(args):
                 adds += 1
                 print(f"  + add: {tag}/{filename}")
 
+            before = cache["by_sha"].get(sha)
+            before = json.dumps(before, sort_keys=True) if before is not None else None
             raw, cached = raw_features_for(sha, AUDIO_ROOT / tag / filename,
                                            cache, wizard_feats.get(sha))
+            # checkpoint: a long upgrade that dies keeps what it measured
+            if json.dumps(raw, sort_keys=True) != before:
+                unsaved = True
+            if unsaved and time.monotonic() - last_save >= CACHE_CHECKPOINT_S:
+                save_cache(cache)
+                last_save, unsaved = time.monotonic(), False
             mix = dict(raw.get("mix") or {"v": ftmod.MIX_VERSION, "mixable": 0.0})
             delta = mixfix["grids"].get(sha)
             if delta is not None and "grid" in mix:
                 mix["grid"] = round(float(mix["grid"]) + float(delta), 3)
                 mix["gridFixed"] = True
+            # THE STEMS RIDE ALONG. tools/stems.py writes mix.stems into the
+            # catalog (Demucs, offline, hours of CI), never into the cache, so
+            # a mix block rebuilt from the cache has none — and every publish
+            # stripped them from all 267 records. Stems depend on the audio
+            # bytes alone: a move, a retag, a mixfix grid delta or a
+            # MIX_VERSION re-extract does not stale them, so a known sha keeps
+            # its block as it is, whatever its sv (stems.py _needs() re-
+            # separates an outdated one). A use-new replacement is a new sha
+            # and arrives without — stems.yml separates it after the push.
+            prior_mix = was["track"].get("mix") if was else None
+            if isinstance(prior_mix, dict) and "stems" in prior_mix and "stems" not in mix:
+                mix["stems"] = prior_mix["stems"]
             entry = {"title": title, "file": filename,
                      "duration": raw["duration"], "sha256": sha,
                      "published": published, "mix": mix, "_raw": raw}
@@ -777,10 +840,10 @@ def build(args):
         catalog["mixfix"] = {"pairs": mixfix["pairs"]}
     CATALOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     CATALOG_PATH.write_text(json.dumps(catalog, indent=1, ensure_ascii=False) + "\n")
-    CACHE_PATH.write_text(json.dumps(cache, indent=0) + "\n")
+    save_cache(cache)
 
     # refresh the fingerprint index so the next run gates against everything
-    fpmod.build_index(AUDIO_ROOT, DNA_ROOT, verbose=False)
+    fpmod.build_index(AUDIO_ROOT, DNA_ROOT, verbose=False, known=catalog_shas(catalog))
 
     n_tracks = len(flat)
     size = CATALOG_PATH.stat().st_size
@@ -800,6 +863,30 @@ def probe_url(url, timeout=10):
         "Origin": "https://example.com", "Range": "bytes=0-1"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, {k.lower(): v for k, v in r.headers.items()}
+
+
+def committed_catalog():
+    """The catalog the last commit shipped, or None with no git, no commit,
+    or a catalog HEAD has never seen. `HEAD:./path` resolves from where the
+    doctor runs, so a scratch tree inside the repo (the tests' temp dirs)
+    skips the comparison instead of reading the repo's own catalog."""
+    try:
+        r = subprocess.run(["git", "show", f"HEAD:./{CATALOG_PATH.as_posix()}"],
+                           capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        cat = json.loads(r.stdout)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return cat if isinstance(cat, dict) else None
+
+
+def has_stems(tr):
+    m = tr.get("mix")
+    return isinstance(m, dict) and isinstance(m.get("stems"), dict)
 
 
 def doctor(args):
@@ -874,19 +961,53 @@ def doctor(args):
     if len(shas) == n_tracks and n_tracks:
         ok("no duplicate hashes")
 
-    # fingerprint index currency
+    # fingerprint index currency — build_index's own rule (fp_currency), read
+    # only: dates first, the audio's sha against dna/index.json on a
+    # mismatch. A fresh clone's checkout dates are not staleness; an MP3
+    # replaced on disk without a rebuild still is.
+    files = fpmod.load_index(DNA_ROOT)
     stale = 0
     for al in cat.get("albums", []):
         for tr in al.get("tracks", []):
             audio = AUDIO_ROOT / al.get("tag", "") / tr.get("file", "")
             fp = DNA_ROOT / al.get("tag", "") / (tr.get("file", "") + ".fp")
-            if not fp.exists() or (audio.exists() and
-                                   fp.stat().st_mtime < audio.stat().st_mtime):
+            if not audio.exists():
+                stale += not fp.exists()       # the missing audio is reported above
+                continue
+            rel = f"{al.get('tag', '')}/{tr.get('file', '')}"
+            if fpmod.fp_currency(audio, fp, files, rel, tr.get("sha256"))[0] == "stale":
                 stale += 1
     if stale:
-        bad(f"fingerprint index stale for {stale} track(s) — run fingerprint.py index")
+        bad(f"fingerprint index stale for {stale} track(s) — run "
+            "fingerprint.py index --audio docs/audio")
     else:
         ok("fingerprint index current")
+
+    # THE STEMS GATE. mix.stems is hours of offline separation that only the
+    # committed catalog holds; a build that drops it sends both stages back
+    # to the spectral band split for every record it touched. Compared by
+    # sha with what HEAD shipped: a record that had a stems block must still
+    # carry one, while a new or replaced record (a new sha) may arrive
+    # without — stems.yml separates it after the push.
+    head = committed_catalog()
+    if head is None:
+        print("  – stems gate skipped (no committed catalog to compare with)")
+    else:
+        had = {tr.get("sha256") for al in head.get("albums", [])
+               for tr in al.get("tracks", []) if tr.get("sha256") and has_stems(tr)}
+        now = {tr["sha256"]: (f"{al.get('tag')}/{tr.get('file')}", has_stems(tr))
+               for al in cat.get("albums", []) for tr in al.get("tracks", [])
+               if tr.get("sha256")}
+        lost = sorted(now[s][0] for s in had if s in now and not now[s][1])
+        if lost:
+            bad(f"{len(lost)} record(s) lost the mix.stems block the committed "
+                f"catalog gave them — e.g. {lost[0]}; rebuild with this "
+                "make_catalog.py (it carries stems over by sha) or restore "
+                "docs/catalog.json from git")
+        else:
+            kept = sum(1 for s in had if s in now)
+            ok(f"stems kept: {kept} record(s) still carry the mix.stems block "
+               "the committed catalog gave them")
 
     size = CATALOG_PATH.stat().st_size
     gz = len(gzip.compress(CATALOG_PATH.read_bytes()))

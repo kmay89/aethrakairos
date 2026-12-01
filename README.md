@@ -25,7 +25,7 @@ docs/index.html            the player — one file
 docs/manifest.webmanifest  + docs/sw.js + docs/icons/     the PWA shell
 docs/catalog.json          the manifest the player fetches (schema v2)
 docs/audio/<album-tag>/…mp3  wizard-produced web MP3s, served same-origin (masters never enter this repo)
-dna/…fp                    Haitsma–Kalker fingerprint index (never fetched by the player)
+dna/…fp, dna/index.json    Haitsma–Kalker fingerprint index + the audio hashes it was made from (never fetched by the player)
 make_catalog.py            catalog builder · dedupe · fingerprint gate · features · doctor
 features.py                Python feature extractor (wizard-matching definitions)
 fingerprint.py             the perceptual identity matrix (index / check / verify)
@@ -204,8 +204,9 @@ nothing, and any machine reuses the cache. WAV decodes natively; MP3 needs
 `ffmpeg` on PATH; both need `numpy`.
 
 `make_catalog.py doctor` validates: schema v2, every mandatory field, art per
-album, no duplicate hashes, fingerprint-index currency, catalog size against
-the 500 KB gzip budget, and N sampled track URLs probed for
+album, no duplicate hashes, fingerprint-index currency, no record losing the
+`mix.stems` block the committed catalog gave it, catalog size against the
+1792 KB gzip budget, and N sampled track URLs probed for
 `access-control-allow-origin: *` + HTTP 206 (skippable with `--no-net`). Exit
 is nonzero on any failure, and `publish.sh` is gated on it.
 
