@@ -20,7 +20,7 @@ alignment and read as unrelated — this proves clones and shared material;
 it cannot prove absence of influence.
 
 CLI:
-  fingerprint.py index [--audio DIR] [--dna DIR]     build/refresh dna/*.fp
+  fingerprint.py index [--audio DIR] [--dna DIR]     build/refresh dna/*.fp + dna/index.json
   fingerprint.py check FILE --against DIR|--parent REF [--audio DIR] [--dna DIR]
   fingerprint.py verify --flavors docs/flavors.json  audit flavor lineage
 
@@ -28,10 +28,13 @@ Requires numpy. WAV decodes natively; anything else goes through ffmpeg.
 """
 
 import argparse
+import hashlib
 import json
+import os
 import struct
 import subprocess
 import sys
+import time
 import wave
 from pathlib import Path
 
@@ -49,6 +52,13 @@ WINDOW_S = 10.0          # best-window length for the window BER
 CLONE_BER = 0.14
 RELATED_BER = 0.30
 FP_MAGIC = b"MB8FP\x01"
+FP_ALGO = 1              # bump by hand when fingerprint() changes in a way its parameters don't show
+# The index's fp_version: the magic, every parameter fingerprint() reads, and
+# FP_ALGO. An index written under another version describes other
+# fingerprints, so every entry is void and every .fp is made again.
+FP_VERSION = (f"{FP_MAGIC[:-1].decode()}{FP_MAGIC[-1]}/{FP_SR}/{FRAME_S}/{HOP_S}/"
+              f"{BANDS}/{F_LO:g}-{F_HI:g}/{FP_ALGO}")
+INDEX_NAME = "index.json"  # dna/index.json: {fp_version, files: {rel: {sha, size, mtime_ns}}}
 
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus"}
 
@@ -323,21 +333,125 @@ def fp_path_for(audio_path, audio_root, dna_root):
     return Path(dna_root) / rel.with_suffix(rel.suffix + ".fp")
 
 
-def build_index(audio_root, dna_root, verbose=True):
-    """Fingerprint every audio file under audio_root into dna_root. Skips
-    up-to-date .fp files; prunes .fp files whose audio vanished."""
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_index(dna_root):
+    """dna/index.json's files map. None when there is no usable index (absent
+    or unreadable): the next build_index seeds one by hashing, in seconds. {}
+    when it was written under another fp_version: every entry is void."""
+    try:
+        idx = json.loads((Path(dna_root) / INDEX_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(idx, dict) or not isinstance(idx.get("files"), dict):
+        return None
+    return idx["files"] if idx.get("fp_version") == FP_VERSION else {}
+
+
+def _fp_readable(fp):
+    try:
+        with open(fp, "rb") as f:
+            return f.read(len(FP_MAGIC)) == FP_MAGIC
+    except OSError:
+        return False
+
+
+def fp_currency(audio, fp, files, rel, known_sha=None):
+    """THE ONE RULE for whether a .fp still fingerprints its audio, shared by
+    build_index and the doctor. Returns (verdict, sha256 of the audio or None
+    when it was not read):
+      current  the fast path: the .fp is no older than its audio and the size
+               is the indexed one. Nothing is read.
+      kept     the dates say stale, the bytes say otherwise: the audio hashes
+               to the indexed sha. A fresh clone's checkout dates every file
+               by checkout order, which read 267 tracks stale and cost 12.5
+               min of re-fingerprinting; the .fp only needs re-dating.
+      stale    fingerprint it again (also: an MP3 replaced on disk).
+    files is load_index()'s map, or None while seeding: with no index yet, a
+    .fp is kept when the catalog's sha (known_sha) names these bytes or when
+    it is no older than its audio — the rule the index replaces. The
+    recorded mtime_ns is never trusted: a checkout or a time-preserving copy
+    says nothing about the bytes."""
+    audio, fp = Path(audio), Path(fp)
+    if not fp.exists():
+        return "stale", None
+    st = audio.stat()
+    rec = files.get(rel) if files else None
+    newer = fp.stat().st_mtime >= st.st_mtime
+    if isinstance(rec, dict) and rec.get("size") == st.st_size and newer:
+        return "current", None
+    sha = sha256_file(audio)
+    if not _fp_readable(fp):
+        return "stale", sha
+    if isinstance(rec, dict):
+        return ("kept" if rec.get("sha") == sha else "stale"), sha
+    if files is None and (sha == known_sha or newer):
+        return "kept", sha
+    return "stale", sha
+
+
+def _write_if_changed(path, text):
+    """Atomically (temp file, then rename), and only when the text differs,
+    so a build that changed nothing leaves `git add dna` a no-op."""
+    path = Path(path)
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return False
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return True
+
+
+def build_index(audio_root, dna_root, verbose=True, known=None):
+    """Fingerprint every audio file under audio_root into dna_root and record
+    each in dna/index.json. Skips current .fp files (fp_currency), re-dates
+    the ones whose bytes are unchanged, prunes .fp files and index entries
+    whose audio vanished. known: {rel: catalog sha256}, consulted only to
+    seed a missing index."""
     audio_root, dna_root = Path(audio_root), Path(dna_root)
-    made = skipped = 0
+    known = known or {}
+    files = load_index(dna_root)
+    out_files = {}
+    made = skipped = redated = 0
     seen = set()
     for p in sorted(audio_root.rglob("*")):
         if p.suffix.lower() not in AUDIO_EXTS or not p.is_file():
             continue
         out = fp_path_for(p, audio_root, dna_root)
+        rel = p.relative_to(audio_root).as_posix()
         seen.add(out)
-        if out.exists() and out.stat().st_mtime >= p.stat().st_mtime:
+        verdict, sha = fp_currency(p, out, files, rel, known.get(rel))
+        st = p.stat()
+        rec = files.get(rel) if files else None
+        if verdict == "current":
+            out_files[rel] = rec
+            skipped += 1
+            continue
+        if verdict == "kept":
+            if out.stat().st_mtime < st.st_mtime:
+                # to now, or the audio's own date if that is later: clock
+                # skew must not defeat the fast path next time
+                t = max(time.time(), st.st_mtime)
+                os.utime(out, (t, t))
+                redated += 1
+            # the record stands as written, so the committed index does not churn
+            out_files[rel] = (rec if isinstance(rec, dict) and rec.get("size") == st.st_size
+                              else {"sha": sha, "size": st.st_size, "mtime_ns": st.st_mtime_ns})
             skipped += 1
             continue
         save_fp(fingerprint_file(p), out)
+        out_files[rel] = {"sha": sha or sha256_file(p), "size": st.st_size,
+                          "mtime_ns": st.st_mtime_ns}
         made += 1
         if verbose:
             print(f"  fp  {p.relative_to(audio_root)}")
@@ -347,8 +461,12 @@ def build_index(audio_root, dna_root, verbose=True):
             if fp not in seen:
                 fp.unlink()
                 pruned += 1
+    _write_if_changed(dna_root / INDEX_NAME,
+                      json.dumps({"fp_version": FP_VERSION, "files": out_files},
+                                 indent=1, sort_keys=True) + "\n")
     if verbose:
-        print(f"index: {made} fingerprinted, {skipped} current, {pruned} pruned")
+        print(f"index: {made} fingerprinted, {skipped} current ({redated} re-dated), "
+              f"{pruned} pruned")
     return made, skipped, pruned
 
 
@@ -395,6 +513,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     if a.cmd == "index":
+        if not Path(a.audio).is_dir():
+            # indexing a tree that is not there would prune every .fp and entry
+            print(f"no audio tree at {a.audio} — pass --audio (the catalog's is docs/audio)")
+            return 2
         build_index(a.audio, a.dna)
         return 0
 

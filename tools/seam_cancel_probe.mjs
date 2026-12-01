@@ -16,6 +16,16 @@
  * tempo with nothing armed behind it. (The first three reads within 250 ms are
  * judged, not a fixed 50 ms window: under load the sampler can land once.)
  *
+ * THE SHELVES. Every act also watches both decks' bass shelves from the act to
+ * the landing, every 20 ms: away from the hand-over window they must follow the
+ * law the seam scheduled (seamBassAt, from MIXER._bassHand) — a shelf stranded
+ * by a write that threw inside a curve shows up here as a deck stuck at +3 dB
+ * or −14 — never rise over the +3 dB lift, and land flat 100 ms after finish()
+ * (its 6 ms glide). A last act, 'stop', pauses the player INSIDE the hand-over
+ * window (the shelves mid-ramp in opposite directions): the seam is torn down
+ * and both shelves must be flat 100 ms later. SEAM_CANCEL_ACTS=stop,off runs
+ * a subset.
+ *
  *   python3 tools/make_mix_fixture.py /tmp/mb8-mix && cp docs/three.min.js /tmp/mb8-mix/
  *   node tools/seam_cancel_probe.mjs /tmp/mb8-mix      (the shell is re-synced from docs/)
  */
@@ -80,8 +90,33 @@ const ACTS = {
   fix: () => document.getElementById('mixSaveFix').click(),
   mixset: () => MIXSET.load({ name: 'probe', sections: [{ name: 'all', minutes: 60 }] }, { quiet: true }),
   repeat: () => { player.repeat = 'one'; },
+  stop: () => player.pause(),
 };
-for (const act of Object.keys(ACTS)){
+// the shelves against the law, from the act until stopped (see the header)
+const shelfWatch = () => page.evaluate(() => {
+  const od = MIXER.outDeck, nd = AE.decks[AE.active];
+  window.__shelf = { dev: 0, devAt: null, top: -Infinity, n: 0 };
+  clearInterval(window.__shelfT);
+  window.__shelfT = setInterval(() => {
+    if (MIXER.phase !== 'running' || MIXER.audioT0 == null || !MIXER._bassHand || !od.shelf || !nd.shelf) return;
+    const h = MIXER._bassHand, f = (AE.ctx.currentTime - MIXER.audioT0) / MIXER.overlap, s = window.__shelf;
+    const v = [od.shelf.gain.value, nd.shelf.gain.value];
+    s.top = Math.max(s.top, v[0], v[1]); s.n++;
+    if (f > 0.01 && f < 0.99 && (f < h.f0 - 0.01 || f > h.f1 + 0.01)){
+      const law = seamBassAt(f, h), d = Math.max(Math.abs(v[0] - law[0]), Math.abs(v[1] - law[1]));
+      if (d > s.dev){ s.dev = d; s.devAt = +f.toFixed(3); }
+    }
+  }, 20);
+});
+const shelfFlat = async (act) => {
+  await page.waitForTimeout(100);
+  const st = await page.evaluate(() => { clearInterval(window.__shelfT); return { s: window.__shelf, flat: AE.decks.map(d => d.shelf ? +d.shelf.gain.value.toFixed(3) : 0), phase: MIXER.phase }; });
+  R(act + ': the shelves never over the +3 dB lift', st.s.top <= 3.01, 'top ' + st.s.top.toFixed(2) + ' dB over ' + st.s.n + ' reads');
+  if (act !== 'stop') R(act + ': the shelves followed the scheduled law (away from the hand-over)', st.s.dev < 0.15, 'worst ' + st.s.dev.toFixed(3) + ' dB at f ' + st.s.devAt);
+  R(act + ': both shelves flat 100 ms after the seam ended', st.flat.every(v => Math.abs(v) < 0.05), 'shelves ' + st.flat.join(' / ') + ' dB · ' + st.phase);
+};
+const only = (process.env.SEAM_CANCEL_ACTS || '').split(',').filter(Boolean);
+for (const act of Object.keys(ACTS).filter(a => !only.length || only.includes(a))){
   console.log(`\nact: ${act}`);
   const done0 = await page.evaluate(() => {
     MIXER.setOn(true); player.repeat = 'off'; if (MIXSET.active) MIXSET.clear();
@@ -93,7 +128,25 @@ for (const act of Object.keys(ACTS)){
   await page.waitForFunction('MIXER.phase === "armed" && player.tracks[MIXER.next] && player.tracks[MIXER.next].title === "beta"', null, { timeout: 40000 });
   await page.evaluate(() => { const d = AE.decks[AE.active]; try { d.a.currentTime = Math.max(0, MIXER.plan.startA - 3); } catch (e){} });
   await page.waitForFunction('MIXER.phase === "running"', null, { timeout: 60000 });
-  await page.waitForFunction('MIXER.phase === "running" && MIXER.audioT0 != null && (AE.ctx.currentTime - MIXER.audioT0) / MIXER.overlap >= 0.3', null, { timeout: 20000, polling: 10 });
+  await shelfWatch();
+  // the planning acts a third of the way in; the stop INSIDE the hand-over window
+  await page.waitForFunction(act === 'stop'
+    ? 'MIXER.phase === "running" && MIXER.audioT0 != null && MIXER._bassHand && (AE.ctx.currentTime - MIXER.audioT0) / MIXER.overlap >= MIXER._bassHand.f0 + 0.3 * (MIXER._bassHand.f1 - MIXER._bassHand.f0)'
+    : 'MIXER.phase === "running" && MIXER.audioT0 != null && (AE.ctx.currentTime - MIXER.audioT0) / MIXER.overlap >= 0.3', null, { timeout: 20000, polling: 5 });
+  if (act === 'stop'){
+    const at = await page.evaluate(() => {
+      const h = MIXER._bassHand, f = (AE.ctx.currentTime - MIXER.audioT0) / MIXER.overlap;
+      const od = MIXER.outDeck, nd = AE.decks[AE.active], sh = [od.shelf.gain.value, nd.shelf.gain.value];
+      player.pause();
+      return { f, f0: h.f0, f1: h.f1, sh };
+    });
+    console.log(`  stopped at f ${at.f.toFixed(3)} (hand-over ${at.f0.toFixed(3)}-${at.f1.toFixed(3)}), shelves ${at.sh.map(v => v.toFixed(2)).join(' / ')} dB`);
+    R('stop: inside the hand-over window', at.f >= at.f0 - 0.005 && at.f <= at.f1 + 0.02, 'f ' + at.f.toFixed(3));
+    const torn = await page.waitForFunction('MIXER.phase === "idle"', null, { timeout: 5000 }).then(() => true, () => false);
+    R('stop: the seam is torn down', torn);
+    await shelfFlat('stop');
+    continue;
+  }
   const r = await page.evaluate(([name, body]) => new Promise(res => {
     const od = MIXER.outDeck, nd = AE.decks[AE.active], reads = [];
     const read = () => ({ t: performance.now(), gA: od.gain.gain.value, gB: nd.gain.gain.value, rB: nd.a.playbackRate, ppB: nd.a.preservesPitch, phase: MIXER.phase });
@@ -115,6 +168,7 @@ for (const act of Object.keys(ACTS)){
     !!r.pairBefore && r.pairBefore.split(' → ')[0] !== r.pairBefore.split(' → ')[1], r.pairBefore || 'no pair');
   const landed = await page.waitForFunction(n => (window.__mixCompleted || 0) > n, done0, { timeout: 20000 }).then(() => true, () => false);
   R(act + ': it landed by its own clock (finish)', landed, landed ? '' : 'phase ' + await page.evaluate(() => MIXER.phase));
+  await shelfFlat(act);
   if (act === 'off' || act === 'repeat'){
     const home = await page.waitForFunction('!MIXER._home', null, { timeout: 15000, polling: 50 }).then(() => true, () => false);
     await page.waitForTimeout(1500);

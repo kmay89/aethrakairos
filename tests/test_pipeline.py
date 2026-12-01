@@ -9,7 +9,11 @@ identically to real encodes.
   python3 tests/test_pipeline.py
 """
 
+import base64
+import contextlib
+import gzip
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -28,6 +32,9 @@ import numpy as np
 import fingerprint as fp
 import features as ft
 import make_catalog as mc
+
+sys.path.insert(0, str(ROOT / "tools"))
+import stems as stemsmod
 
 
 # ---------------------------------------------------------------- synth
@@ -142,6 +149,116 @@ class TestFingerprint(unittest.TestCase):
         b = fp.fingerprint(fp.resample_poly(synth_track(99), 44100, fp.FP_SR))
         r = fp.compare(a, b)
         self.assertEqual(r["verdict"], "UNRELATED", r)
+
+
+class TestFingerprintIndex(TmpRepo):
+    """dna/index.json: currency by content. The dates are the fast path; on a
+    mismatch the audio's sha decides, so a fresh clone's checkout dates do
+    not cost 12.5 min of re-fingerprinting."""
+
+    def setUp(self):
+        super().setUp()
+        for i, name in enumerate(("a/01-x.mp3", "a/02-y.mp3", "b/01-z.mp3")):
+            write_wav(Path("audio") / name, synth_track(300 + i, dur=6.0))
+        self.made = []
+        self._orig = fp.fingerprint_file
+        fp.fingerprint_file = lambda p: self.made.append(Path(p).name) or self._orig(p)
+
+    def tearDown(self):
+        fp.fingerprint_file = self._orig
+        super().tearDown()
+
+    def index(self, **kw):
+        self.made.clear()
+        return fp.build_index("audio", "dna", verbose=False, **kw)
+
+    def text(self):
+        return Path("dna/index.json").read_text()
+
+    def date(self, path, dt):
+        st = Path(path).stat()
+        os.utime(path, (st.st_atime, st.st_mtime + dt))
+
+    def test_records_each_files_sha(self):
+        self.assertEqual(self.index(), (3, 0, 0))
+        idx = json.loads(self.text())
+        self.assertEqual(idx["fp_version"], fp.FP_VERSION)
+        self.assertEqual(sorted(idx["files"]), ["a/01-x.mp3", "a/02-y.mp3", "b/01-z.mp3"])
+        for rel, rec in idx["files"].items():
+            p = Path("audio") / rel
+            self.assertEqual(rec["sha"], hashlib.sha256(p.read_bytes()).hexdigest())
+            self.assertEqual((rec["size"], rec["mtime_ns"]), (p.stat().st_size, p.stat().st_mtime_ns))
+        self.assertEqual(self.index(), (0, 3, 0))
+
+    def test_audio_dated_forward_stays_current_and_is_redated(self):
+        self.index()
+        before, stamp = self.text(), Path("dna/index.json").stat().st_mtime_ns
+        for p in Path("audio").rglob("*.mp3"):
+            self.date(p, 100)
+        self.assertEqual(self.index(), (0, 3, 0))
+        self.assertEqual(self.made, [])
+        for p in Path("audio").rglob("*.mp3"):
+            f = fp.fp_path_for(p, Path("audio"), Path("dna"))
+            self.assertGreaterEqual(f.stat().st_mtime, p.stat().st_mtime, "re-dated")
+        self.assertEqual(self.text(), before)
+        self.assertEqual(Path("dna/index.json").stat().st_mtime_ns, stamp, "the index is not rewritten")
+
+    def test_a_flipped_byte_is_fingerprinted_again(self):
+        self.index()
+        p = Path("audio/a/02-y.mp3")
+        b = bytearray(p.read_bytes())
+        b[5000] ^= 1
+        p.write_bytes(bytes(b))
+        self.assertEqual(self.index()[0], 1)
+        self.assertEqual(self.made, ["02-y.mp3"])
+        rec = json.loads(self.text())["files"]["a/02-y.mp3"]
+        self.assertEqual(rec["sha"], hashlib.sha256(bytes(b)).hexdigest())
+
+    def test_new_and_vanished_files(self):
+        self.index()
+        write_wav("audio/b/02-new.mp3", synth_track(310, dur=6.0))
+        Path("audio/a/01-x.mp3").unlink()
+        self.assertEqual(self.index(), (1, 2, 1))
+        self.assertEqual(self.made, ["02-new.mp3"])
+        self.assertEqual(sorted(json.loads(self.text())["files"]),
+                         ["a/02-y.mp3", "b/01-z.mp3", "b/02-new.mp3"])
+        self.assertFalse(Path("dna/a/01-x.mp3.fp").exists())
+
+    def test_a_missing_index_is_seeded(self):
+        self.index()
+        before = self.text()
+        Path("dna/index.json").unlink()
+        # fresh-clone dates: every .fp checked out before its audio
+        for f in Path("dna").rglob("*.fp"):
+            self.date(f, -16)
+        known = {"a/01-x.mp3": json.loads(before)["files"]["a/01-x.mp3"]["sha"]}
+        # the catalog names a/01-x's bytes; b/01-z's .fp is no older than its
+        # audio; a/02-y has neither, and is the only one fingerprinted again
+        self.date("dna/b/01-z.mp3.fp", 32)
+        self.assertEqual(self.index(known=known)[0], 1)
+        self.assertEqual(self.made, ["02-y.mp3"])
+        self.assertEqual(self.text(), before, "the same index, by hashing alone")
+        # a .fp that is not a fingerprint is never kept
+        Path("dna/index.json").unlink()
+        Path("dna/b/01-z.mp3.fp").write_bytes(b"junk")
+        self.index(known=known)
+        self.assertEqual(self.made, ["01-z.mp3"])
+        # an unreadable index is absent, not void: seeded again in seconds
+        Path("dna/index.json").write_text("{")
+        self.assertEqual(self.index(), (0, 3, 0))
+
+    def test_a_new_fp_version_voids_every_entry(self):
+        self.index()
+        idx = json.loads(self.text())
+        idx["fp_version"] = "MB8FP1/11025/0.37/0.023/33/300-2000/0"
+        Path("dna/index.json").write_text(json.dumps(idx))
+        self.assertEqual(self.index()[0], 3)
+        self.assertEqual(json.loads(self.text())["fp_version"], fp.FP_VERSION)
+
+    def test_index_refuses_a_missing_audio_tree(self):
+        self.index()
+        self.assertEqual(fp.main(["index", "--audio", "nowhere", "--dna", "dna"]), 2)
+        self.assertEqual(len(list(Path("dna").rglob("*.fp"))), 3, "nothing pruned")
 
 
 # ---------------------------------------------------------------- features
@@ -443,6 +560,45 @@ class TestCatalogBuild(TmpRepo):
         finally:
             ft.extract = orig
         self.assertEqual(calls, [], "re-run must recompute nothing")
+
+    def test_stems_survive_a_cache_hit_and_a_reextract(self):
+        # mix.stems is written into the catalog by tools/stems.py, never into
+        # the cache: a rebuild used to strip it from every record
+        self.masters({"A": {"01-x.mp3": synth_beat_track(124.0), "02-y.mp3": 12}})
+        self.build()
+        cat = self.catalog()
+        banked = {}
+        for i, (tag, tr) in enumerate(self.flat(cat)):
+            # the second block is an outdated version: carried as it is all the same
+            banked[f"{tag}/{tr['file']}"] = {
+                "sv": stemsmod.STEMS_VERSION - i, "hz": 12.0,
+                "d": "0919" * (3 + i), "b": "5555", "v": "0000", "o": "1234"}
+        self.assertEqual(stemsmod.reapply(cat, banked), 2)
+        Path("docs/catalog.json").write_text(json.dumps(cat, indent=1, ensure_ascii=False) + "\n")
+        want = {tr["sha256"]: json.dumps(tr["mix"]["stems"]) for _, tr in self.flat()}
+
+        def stems_by_sha():
+            return {tr["sha256"]: json.dumps(tr["mix"].get("stems")) for _, tr in self.flat()}
+
+        self.build()                                   # every record a cache hit
+        self.assertEqual(stems_by_sha(), want)
+        Path("features-cache.json").unlink()           # every record re-extracted
+        calls = []
+        orig = ft.extract
+        ft.extract = lambda p: calls.append(p) or orig(p)
+        try:
+            self.build()
+        finally:
+            ft.extract = orig
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(stems_by_sha(), want, "byte-identical, sha by sha")
+        # a new sha arrives without stems; the known ones keep theirs
+        write_wav("masters/A/03-z.mp3", synth_track(13))
+        self.build()
+        got = stems_by_sha()
+        self.assertEqual(len(got), 3)
+        self.assertEqual({s: v for s, v in got.items() if s in want}, want)
+        self.assertEqual([v for s, v in got.items() if s not in want], ["null"])
 
     def test_wav_in_audio_fails_build(self):
         self.masters({"A": {"01-x.mp3": 51}})
@@ -756,6 +912,92 @@ class TestCatalogMix(TmpRepo):
         self.assertEqual(tr["gain"], ft.track_gain(raw["lufs"], raw["peak"]))
         self.assertEqual(tr["gain"], tr0["gain"], "the same record meters the same")
 
+    def to_v3(self):
+        """The shipped cache's shape: a v3 file whose entries lack the
+        instrumentation, were metered by the old meter and carry a v2 mix."""
+        cache = json.loads(Path("features-cache.json").read_text())
+        cache["v"] = 3
+        for r in cache["by_sha"].values():
+            r["v"] = 3
+            for k in ("instr", "lv", "peak"):
+                r.pop(k, None)
+            r["mix"]["v"] = 2
+        Path("features-cache.json").write_text(json.dumps(cache, indent=0) + "\n")
+        return cache
+
+    def test_a_v3_cache_upgrades_without_a_full_extract(self):
+        self.masters({"A": {"01-x.mp3": synth_beat_track(124.0), "02-y.mp3": 42}})
+        self.build()
+        want = {tr["sha256"]: tr for _, tr in self.flat()}
+        v3 = self.to_v3()
+
+        def refuse(p):
+            raise AssertionError(f"full extract of {p}")
+        orig = ft.extract
+        ft.extract = refuse
+        try:
+            self.assertEqual(self.build(), 0)
+        finally:
+            ft.extract = orig
+        cache = json.loads(Path("features-cache.json").read_text())
+        self.assertEqual(cache["v"], ft.FEATURES_VERSION, "written back as v4")
+        for sha, r in cache["by_sha"].items():
+            self.assertEqual((r["v"], r["lv"], r["mix"]["v"]),
+                             (ft.FEATURES_VERSION, ft.LOUDNESS_VERSION, ft.MIX_VERSION))
+            for k in ("duration", "centroid", "entropy", "onset_rate", "bpm", "env"):
+                self.assertEqual(r[k], v3["by_sha"][sha][k], f"{k} kept as cached")
+        for _, tr in self.flat():
+            w = want[tr["sha256"]]
+            self.assertEqual(tr["features"], w["features"], "instr and texture come back")
+            self.assertEqual(tr["gain"], w["gain"])
+
+    def test_refresh_v4_matches_a_fresh_extract(self):
+        for name, x in (("a.wav", synth_beat_track(124.0)), ("b.wav", synth_track(42))):
+            write_wav(name, x)
+            full = ft.extract(name)
+            old = {k: v for k, v in full.items() if k not in ("instr", "lv", "peak")}
+            old.update(v=3, lufs=-30.0, dynamics=1.0)
+            up = ft.refresh_v4(name, old)
+            self.assertEqual(up, full, f"{name}: instr and the meter, bit for bit")
+            # an entry whose meter is current is not decoded for the meter again
+            cur = dict(full, v=3)
+            cur.pop("instr")
+            orig = ft.decode_audio
+            ft.decode_audio = lambda *a, **k: (_ for _ in ()).throw(AssertionError("meter decode"))
+            try:
+                self.assertEqual(ft.refresh_v4(name, cur), full)
+            finally:
+                ft.decode_audio = orig
+
+    def test_a_killed_upgrade_resumes(self):
+        self.masters({"A": {"01-x.mp3": synth_beat_track(124.0), "02-y.mp3": 42}})
+        self.build()
+        self.to_v3()
+        calls = []
+        orig, ck = ft.refresh_v4, mc.CACHE_CHECKPOINT_S
+
+        def dies_on_the_second(p, raw):
+            calls.append(p)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return orig(p, raw)
+        mc.CACHE_CHECKPOINT_S = 0.0
+        ft.refresh_v4 = dies_on_the_second
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.build()
+            cache = json.loads(Path("features-cache.json").read_text())
+            self.assertEqual(sorted(r["v"] for r in cache["by_sha"].values()), [3, 4],
+                             "the first record's upgrade was checkpointed")
+            calls.clear()
+            ft.refresh_v4 = lambda p, raw: calls.append(p) or orig(p, raw)
+            self.assertEqual(self.build(), 0)
+        finally:
+            ft.refresh_v4, mc.CACHE_CHECKPOINT_S = orig, ck
+        self.assertEqual(len(calls), 1, "the resumed run upgrades only what was left")
+        cache = json.loads(Path("features-cache.json").read_text())
+        self.assertTrue(all(r["v"] == ft.FEATURES_VERSION for r in cache["by_sha"].values()))
+
     def test_the_gain_in_the_catalog_is_the_law(self):
         self.masters({"A": {"01-x.mp3": synth_beat_track(124.0)}})
         self.build()
@@ -855,11 +1097,105 @@ class TestDoctor(TmpRepo):
             f.unlink()
         self.assertEqual(self.doctor(), 1)
 
+    def test_a_fresh_clone_is_clean_and_its_build_refingerprints_nothing(self):
+        # a checkout dates files by checkout order: every .fp older than its
+        # MP3 read 'stale' and failed the doctor on every fresh clone
+        self.seed()
+        index = Path("dna/index.json").read_text()
+        for f in Path("dna").rglob("*.fp"):
+            st = f.stat()
+            os.utime(f, (st.st_atime, st.st_mtime - 16))
+        self.assertEqual(self.doctor(), 0, "with the committed index")
+        Path("dna/index.json").unlink()
+        self.assertEqual(self.doctor(), 0, "with no index: the catalog's sha names the bytes")
+        calls = []
+        orig = fp.fingerprint_file
+        fp.fingerprint_file = lambda p: calls.append(p) or orig(p)
+        try:
+            self.build()
+        finally:
+            fp.fingerprint_file = orig
+        self.assertEqual(calls, [], "seeded by hashing, not by fingerprinting")
+        self.assertEqual(Path("dna/index.json").read_text(), index)
+        self.assertEqual(self.doctor(), 0)
+
+    def test_fails_on_an_mp3_replaced_without_a_rebuild(self):
+        self.seed()
+        tag, tr = self.flat()[0]
+        write_wav(Path("docs/audio") / tag / tr["file"], synth_track(64))
+        self.assertEqual(self.doctor(), 1)
+
+    def test_fails_when_the_fingerprint_algorithm_moved(self):
+        self.seed()
+        idx = json.loads(Path("dna/index.json").read_text())
+        idx["fp_version"] = "MB8FP1/11025/0.37/0.023/33/300-2000/0"
+        Path("dna/index.json").write_text(json.dumps(idx))
+        self.assertEqual(self.doctor(), 1)
+
     def test_fails_on_missing_file(self):
         self.seed()
         cat = json.loads(Path("docs/catalog.json").read_text())
         first = Path("docs/audio/album-one") / cat["albums"][0]["tracks"][0]["file"]
         first.unlink()
+        self.assertEqual(self.doctor(), 1)
+
+    def test_stems_gate_compares_by_sha_with_the_committed_catalog(self):
+        self.seed()
+
+        def git(*a):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
+                            "-c", "commit.gpgsign=false", *a],
+                           check=True, capture_output=True)
+
+        def save(cat):
+            Path("docs/catalog.json").write_text(json.dumps(cat, indent=1, ensure_ascii=False) + "\n")
+
+        git("init", "-q")
+        cat = self.catalog()
+        cat["albums"][0]["tracks"][0]["mix"]["stems"] = {"sv": 2, "hz": 12.0, "d": "0919"}
+        save(cat)
+        git("add", "docs/catalog.json")
+        git("commit", "-q", "-m", "shipped")
+        self.assertEqual(self.doctor(), 0, "kept, and a record never separated is no loss")
+        # a new record (a new sha) arrives without stems: tolerated
+        write_wav("masters/Album One/03-gamma.mp3", synth_track(63))
+        self.build()
+        self.assertEqual(len(self.flat()), 3)
+        self.assertEqual(self.doctor(), 0)
+        # a build that drops a block HEAD shipped fails the publish
+        cat = self.catalog()
+        stems = cat["albums"][0]["tracks"][0]["mix"].pop("stems")
+        save(cat)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.doctor(), 1)
+        self.assertIn("1 record(s) lost the mix.stems block", out.getvalue())
+        # …but a sha the catalog no longer carries (replaced by a new name) is not a loss
+        cat["albums"][0]["tracks"][0]["sha256"] = "0" * 64
+        save(cat)
+        self.assertEqual(self.doctor(), 0)
+        self.assertTrue(stems)
+
+    def test_size_budget_holds_the_shipped_catalog(self):
+        # the shipped catalog is 1617 KB gzipped (stems ~759 KB + score
+        # ~807 KB): the old 1536 KB ceiling failed it and stopped publish.sh
+        self.seed()
+        cat = self.catalog()
+        rng = np.random.default_rng(5)
+
+        def pad_to(kb):
+            n = kb * 1024
+            for _ in range(4):
+                cat["pad"] = base64.b64encode(rng.bytes(max(0, n))).decode()
+                text = (json.dumps(cat, indent=1, ensure_ascii=False) + "\n").encode()
+                n += kb * 1024 - len(gzip.compress(text))
+            Path("docs/catalog.json").write_bytes(text)
+            got = len(gzip.compress(text)) / 1024
+            self.assertAlmostEqual(got, kb, delta=2)
+
+        pad_to(1617)
+        self.assertEqual(self.doctor(), 0)
+        pad_to(1860)
         self.assertEqual(self.doctor(), 1)
 
 

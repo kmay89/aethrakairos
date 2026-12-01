@@ -806,6 +806,26 @@ def refresh_key(path, mix):
     return out
 
 
+def refresh_v4(path, raw):
+    """The cache-upgrade path for a FEATURES_VERSION 3 raw, which lacks only the
+    instrumentation v4 added: instr from the same 44.1 kHz mono decode and STFT
+    extract() reads (so it matches a fresh extract bit for bit), and the meter
+    re-run only when the entry's lv is stale. No onsets, tempo, beat tracking,
+    key or score: every other cached measure, the mix block included, is kept
+    byte for byte (make_catalog brings the mix block up to date on its own).
+    The HPSS median filters are most of an extract's cost, so this saves
+    little time; what it buys is a resumable upgrade that recomputes nothing
+    already cached."""
+    mono, sr = decode_mono(path, sr=44100)
+    spec, freqs = stft_power(mono, sr)
+    out = dict(raw)
+    out["instr"] = instrumentation(spec, freqs)
+    if raw.get("lv") != LOUDNESS_VERSION:
+        out.update(loudness_stats(*decode_audio(path)))
+    out["v"] = FEATURES_VERSION
+    return out
+
+
 def extract_mix_file(path):
     """Mix block alone — the cache-upgrade path for tracks whose loudness
     features are already cached from before the mix engine existed."""

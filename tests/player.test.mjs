@@ -30,9 +30,11 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' SEGUE_BARS, SECTION_CHANGE, sectionChangeClass, LENS_HYST,' +
   ' camelotParse, camelotCompat, tempoFoldRatio, SYNC_MAX_TEMPO, SYNC_VINYL_MAX, keyLockFor, planTransition, glideRates, SEAM_HOME_CENTS_PER_S, seamHomeSecs, seamHomeRate, driftTrim,' +
   ' mixMatchScore, chartSet, nextUp, energyArcBias, stemWindow, vocalClashBias,' +
-  ' equalPowerXfade, xfadeCurve, seamOutHold, seamLeadAvail, seamPhaseTrim, seamPhaseErr, seamTake, seamNudge, seamBuffered, seamStreamReady, seamDeferBar, seamEntry, seamLeadFor, SEAM_LEAD, BEATMIX_LEAD,' +
+  ' equalPowerXfade, xfadeCurve, seamOutHold, seamLeadAvail, seamPhaseErr, seamTake, seamBuffered, seamStreamReady, seamDeferBar, seamEntry, seamLeadFor, SEAM_LEAD, BEATMIX_LEAD,' +
+  ' seamBarBeat, seamBarErr, seamBarMiss, seamBarWrap, SEAM_WAKE_S, SEAM_WAKE_MIN, SEAM_WAKE_TOL, SEAM_SERVO, SEAM_CENT, seamServoLevel, seamServo,' +
   ' SEAM_CUE_S, SEAM_CUE_MIN, SEAM_CUE_TOL, SEAM_CUE_LAT, seamCueTarget, seamCuePoint, seamCueDue, seamCueStep, seamCueHolds, seamCueLearn,' +
   ' SEAM_SCENE, seamSceneCue, pinchDolly, ndcOf,' +
+  ' BEATMIX_BASS_DUCK, BEATMIX_BASS_LIFT, SEAM_BASS_HAND_BEATS, SEAM_BASS_GUARD, SEAM_BASS_HYST, seamBassDb, seamBassHand, seamBassShare, seamBassAt, seamBassPlan, seamBassOwner,' +
   ' XFADER_CUT_EDGE, XFADER_PARK, FADER_IDLE_S, xfaderGains, xfaderPosFromSeam, xfaderPosFromGains, xfaderArbiter, syncRateFor, faderIdleStop, XFADER_HOME, xfaderHeld, xfaderAutoTo, XFADER_STEP_ASIDE, xfaderCancelMode, deckSlot, seamPitchCarry, XF_DBL_MS, XF_DBL_REACH, xfaderDoubleTap, boothFaderKey,' +
   ' FX_DIVS, beatLen, loopBounds, loopWrap, loopResize, rollReturn, rollPos, fxWet, fxFilter, fxTime, fxGateHold, brakeRate, fxAutoPick,'  +
   ' FX_UNITS, FX_SENDS, FX_INSERTS, FX_AMT, FX_MIX, fxMix, FILTER_DETENT, fxFilterQ, qDb, Q_FLAT_DB, fxFilterArbiter, fxSeamHz,'  +
@@ -718,6 +720,10 @@ function mixerRig(o){
   for (const k of ['keyLockFor', 'glideRates', 'seamPitchCarry', 'seamHomeSecs', 'seamHomeRate', 'xfaderCancelMode', 'XFADER_STEP_ASIDE',
     'clockReset', 'makeMediaClock', 'SEAM_CUE_LAT', 'clamp01', 'seamEntry', 'seamLeadFor', 'seamDeferBar', 'xfadeCurve', 'seamOutHold',
     'xfaderPosFromSeam', 'xfaderHeld', 'seamPhaseTrim', 'seamPhaseErr', 'seamNudge', 'MIX_STYLES', 'MIX_STYLE_ORDER', 'styleExitBase']) env[k] = S[k];
+  for (const k of ['BEATMIX_BASS_DUCK', 'seamBassDb', 'seamBassHand', 'seamBassShare', 'seamBassAt', 'seamBassPlan', 'seamBassOwner', 'xfaderGains']) env[k] = S[k];
+  for (const k of ['seamBarErr', 'seamBarMiss', 'seamBarWrap', 'seamBarBeat', 'seamTake', 'equalPowerXfade', 'IOS_SEAM_SEEK', 'IOS_SEAM_SEEKS', 'SEAM_WAKE_S', 'SEAM_WAKE_MIN', 'SEAM_WAKE_TOL', 'SEAM_SERVO', 'SEAM_CENT', 'seamServo', 'xfaderGains']) env[k] = S[k];   // the take, the wake and the servo (P9)
+  env.clamp = (v, a, b) => v < a ? a : (v > b ? b : v); env.ratesHeld = () => !!o.held;   // (o.held: an iPhone's decks in the graph)
+  player.commitMix = function(i, opts){ this.cur = i; this.deferred = !!(opts && opts.deferUi); }; player.flushMixUi = function(){ this.flushes = (this.flushes || 0) + 1; };   // (the commit's UI half: commitMix defers, flushMixUi draws)
   const M = new Function(...Object.keys(env), 'return ' + src + ';')(...Object.values(env));
   let arms = 0;
   Object.assign(M, { arm(){ arms++; }, _uncue(){}, _cueHolds: () => false, _cueStop(){}, _warmB(){}, _clearPreloadListener(){}, _armSampler(){} });
@@ -811,6 +817,155 @@ test('the way home is void once its record is not the one heard: paused or retir
     for (let k = 0; k < 400; k++){ r.clock.ms += 16; r.M.update(r.clock.ms / 1000, 0.016); }
     assert.ok(r.M._home == null && r.B.a.playbackRate === 1 && r.log.length === n, 'replaced: nothing written to the new record · ' + JSON.stringify(r.log.slice(n, n + 3))); }
 });
+/* AN AUDIOPARAM WITH A TIMELINE, as the browser keeps one: sets, linear
+   ramps, setTarget, value curves — and a write that lands inside a curve
+   THROWS, as Chromium's does — cancelScheduledValues, and, with `hold`,
+   cancelAndHoldAtTime (without it, the arbiter's Firefox path: .value, then
+   cancel and pin). `.value` reads the timeline at the context's clock. */
+function autoParam(ctx, v0, hold){
+  const ev = [];
+  const inCurve = t => ev.some(e => e.k === 'crv' && t >= e.t && t < e.t + e.d);
+  const add = e => { if (inCurve(e.t)) throw new Error('NotSupportedError: inside a value curve'); ev.push(e); ev.sort((a, b) => a.t - b.t); };
+  const at = T => {
+    let v = v0, vt = -Infinity, tg = null;
+    const cur = t => tg ? tg.v + (tg.from - tg.v) * Math.exp(-(t - tg.t) / tg.tau) : v;
+    for (const e of ev){
+      if (e.k === 'lin'){
+        const s0 = cur(vt);
+        if (T < e.t) return vt === -Infinity ? s0 : s0 + (e.v - s0) * (T - vt) / (e.t - vt);
+        v = e.v; vt = e.t; tg = null; continue;
+      }
+      if (e.t > T) return cur(T);
+      if (e.k === 'set'){ v = e.v; vt = e.t; tg = null; }
+      else if (e.k === 'tgt'){ tg = { t: e.t, v: e.v, tau: e.tau, from: cur(e.t) }; vt = e.t; }
+      else {
+        if (T < e.t + e.d){ const u = (T - e.t) / e.d * (e.c.length - 1), i = Math.floor(u); return e.c[i] + (e.c[Math.min(i + 1, e.c.length - 1)] - e.c[i]) * (u - i); }
+        v = e.c[e.c.length - 1]; vt = e.t + e.d; tg = null;
+      }
+    }
+    return cur(T);
+  };
+  const cut = (t, keepAt) => { for (let i = ev.length - 1; i >= 0; i--){ const e = ev[i]; if ((keepAt ? e.t > t : e.t >= t) || (e.k === 'crv' && e.t + e.d > t)) ev.splice(i, 1); } };
+  const p = {
+    curves: 0, at,
+    get value(){ return at(ctx.currentTime); },
+    set value(x){ add({ k: 'set', t: ctx.currentTime, v: x }); },
+    setValueAtTime(x, t){ add({ k: 'set', t, v: x }); },
+    linearRampToValueAtTime(x, t){ add({ k: 'lin', t, v: x }); },
+    setTargetAtTime(x, t, tau){ add({ k: 'tgt', t, v: x, tau }); },
+    setValueCurveAtTime(c, t, d){
+      if (ev.some(e => e.t >= t && e.t < t + d)) throw new Error('NotSupportedError: a curve over other events');
+      add({ k: 'crv', t, c: Array.from(c), d }); p.curves++;
+    },
+    cancelScheduledValues(t){ cut(t, false); },
+  };
+  if (hold) p.cancelAndHoldAtTime = t => { const x = at(t); cut(t, true); ev.push({ k: 'set', t, v: x }); ev.sort((a, b) => a.t - b.t); };
+  return p;
+}
+// the mixer rig with the page's own gain arbiter and timeline shelves, and a
+// clock that runs: `step(ms)` advances the audio clock a millisecond at a time,
+// A's playhead by the rate it is actually playing at, and a frame every 16 ms
+function bassRig(o){
+  o = o || {};
+  const r = mixerRig(o);
+  const gw = html.match(/\n  gainWrite\(param, target, tau\)\{[\s\S]*?\n  \},/)[0].trim().replace(/,$/, '');
+  r.DECKS.gainWrite = new Function('AE', 'return function ' + gw)(r.AE);
+  for (const d of [r.A, r.B]) d.shelf.gain = autoParam(r.AE.ctx, 0, o.hold !== false);
+  r.step = (ms, each) => {
+    for (let i = 0; i < ms; i++){
+      r.AE.ctx.currentTime += 0.001;
+      r.A.a.currentTime += 0.001 * r.A.a.playbackRate;
+      if (i % 16 === 15 && (r.M.phase === 'running' || r.M.phase === 'manual')){ r.clock.ms += 16; r.M.update(r.clock.ms / 1000, 0.016); }
+      if (each) each();
+    }
+  };
+  r.fAt = () => (r.AE.ctx.currentTime - r.M.audioT0) / r.M.overlap;
+  return r;
+}
+test('a SYNCed record on air holds its rate through the blend: the bass changes hands just before ITS downbeat, not after it', () => {
+  // A committed on a SYNC at 1.03× (a hand's): the seam carries that pitch, and the record on air holds it for the whole blend
+  for (const pA of [1.03, 0.97, 1]){
+    const r = bassRig();
+    r.DECKS.slots[0].pitch = pA; r.DECKS.slots[0].synced = pA !== 1;
+    r.arm();
+    r.A.a.currentTime = 100 - 0.5 * pA;              // A reaches its bar line (startA) at the seam's origin, a lead-in from now
+    r.M.fire(0);
+    const h = r.M._bassHand, dur = r.M.overlap, bar = 100 + 8 * 60 / 124;   // 16 beats: the bar line nearest the middle is 8 beats in
+    assert.ok(h && h.bar, pA + '×: placed on a bar line');
+    let fCross = null, aAt = null, bAt = null, aBefore = null;
+    r.step(Math.ceil((r.M.audioT0 - r.AE.ctx.currentTime + dur * 0.6) * 1000), () => {
+      const f = r.fAt();
+      if (aBefore == null && f >= h.f0 - 0.002) aBefore = r.A.shelf.gain.value;
+      if (fCross == null && r.A.a.currentTime >= bar){ fCross = f; aAt = r.A.shelf.gain.value; bAt = r.B.shelf.gain.value; }
+    });
+    const rates = r.log.filter(e => e[0] === 'rate' && e[1] === 'A').map(e => e[2]);
+    assert.ok(rates.length > 0 && rates.every(x => Math.abs(x - pA) < 1e-9), pA + '×: A held at its rate the whole blend (what the placement models) · ' + rates.slice(0, 4));
+    assert.ok(Math.abs(fCross - h.fBar) * dur < 0.0015, pA + `×: A's downbeat where the placement put it — off by ${((fCross - h.fBar) * dur * 1000).toFixed(1)} ms`);
+    const early = (fCross - h.f1) * dur;
+    assert.ok(early >= 0.005 && early <= 0.011, pA + `×: the hand-over ends ${(early * 1000).toFixed(1)} ms BEFORE A's downbeat (a modelled glide ended it after)`);
+    assert.ok(aBefore > 2 && aAt < -13 && bAt > 2, pA + `×: A owned the low end up to the window (${aBefore.toFixed(2)} dB), B owns it on the downbeat (A ${aAt.toFixed(2)}, B ${bAt.toFixed(2)} dB)`);
+  }
+});
+test('a hand on a running beatmix: the shelves follow the fader nodes\' own law, the bass changes sides past the centre, never by a step', () => {
+  assert.ok(Math.abs(S.xfaderGains(0.35, 'cut')[0] - S.xfaderGains(0.35, 'power')[0]) > 0.005, '(the two curves differ at 0.35)');
+  for (const curve of ['power', 'cut']){
+    const r = bassRig(); r.arm(); r.M.fire(0);
+    r.step(Math.round((r.M.audioT0 - r.AE.ctx.currentTime + r.M.overlap * 0.3) * 1000));
+    const f = r.M.yield();
+    assert.ok(f > 0.29 && f < 0.31 && r.M.phase === 'manual', 'yielded at 0.3');
+    r.DECKS.fader.curve = curve;
+    const writes = [], gw = r.DECKS.gainWrite;
+    r.DECKS.gainWrite = (p, v, tau) => { if (p === r.A.shelf.gain || p === r.B.shelf.gain) writes.push([p === r.A.shelf.gain ? 'A' : 'B', v, tau]); return gw(p, v, tau); };
+    const last = side => writes.filter(w => w[0] === side).pop();
+    const solo = (x, i) => Math.min(3, -20 * Math.log10(S.xfaderGains(x, curve)[i]));   // what the FADER node at x takes away, made up
+    // a hand parked a third of the way: A keeps the low end at its solo level, by the handle's own curve
+    r.DECKS.fader.x = 0.35; r.step(160);
+    assert.ok(Math.abs(last('A')[1] - solo(0.35, 0)) < 1e-12 && last('B')[1] === -14, curve + `: A at ${last('A')[1].toFixed(3)} dB`);
+    // the hand rests on the middle, wobbling ±0.02: the bass never changes sides
+    for (let i = 0; i < 60; i++){ r.DECKS.fader.x = 0.5 + 0.02 * Math.sin(i); r.step(16); }
+    assert.ok(writes.length > 0 && writes.every(w => w[2] === 0.02), curve + ': every write through the arbiter on a short glide, never a step');
+    assert.ok(writes.filter(w => w[0] === 'B').every(w => w[1] === -14), curve + ': B never got the bass while the hand rested on the middle');
+    assert.ok(Math.abs(last('A')[1] - solo(r.DECKS.fader.x, 0)) < 1e-12, curve + `: A keeps it (${last('A')[1].toFixed(2)} dB)`);
+    // across the centre and past the margin: it changes sides, once
+    r.DECKS.fader.x = 0.6; r.step(160);
+    assert.ok(last('A')[1] === -14 && Math.abs(last('B')[1] - solo(0.6, 1)) < 1e-12, curve + ': B owns it now');
+    assert.ok(Math.abs(r.B.shelf.gain.value - solo(0.6, 1)) < 0.05 && r.A.shelf.gain.value < -13.9, curve + ': and the shelves have glided there');
+  }
+});
+test('no shelf is stepped, left lifted or left ducked when a seam ends at any f — five endings, with and without cancel-and-hold, against an AudioParam that throws inside a curve', () => {
+  const ends = {
+    finish: r => r.M.finish(),
+    stop: r => r.M.cancel('stopped'),
+    teardown: r => r.M.cancel('route'),
+    'hand commits': (r, w) => { r.M.yield(); r.step(48, w); r.M.finish({ by: 'hand' }); },
+    'hand, then stop': (r, w) => { r.M.yield(); r.step(48, w); r.M.cancel('stopped'); },
+  };
+  let n = 0;
+  for (const hold of [true, false]) for (const [how, end] of Object.entries(ends)){
+    const probe = bassRig({ hold }); probe.arm(); probe.M.fire(0);
+    const h = probe.M._bassHand, fs = [0.02, 0.1, 0.2, 0.3, 0.4, h.f0 - 0.01, h.f0 + 0.001, (h.f0 + h.f1) / 2, h.f1 - 0.001, h.fBar, 0.6, 0.8, 0.97];
+    for (const f of fs){
+      const r = bassRig({ hold }); r.arm(); r.M.fire(0);
+      const sh = [r.A.shelf.gain, r.B.shelf.gain];
+      let prev = null, worstStep = 0, top = -Infinity;
+      const watch = () => { const v = sh.map(p => p.value); if (prev) worstStep = Math.max(worstStep, ...v.map((x, i) => Math.abs(x - prev[i]))); top = Math.max(top, ...v); prev = v; };
+      // to just before f on a frame's step, then a millisecond at a time from there
+      const toF = Math.round((r.M.audioT0 - r.AE.ctx.currentTime + r.M.overlap * f) * 1000);
+      r.step(Math.max(0, toF - 30)); r.step(30, watch);
+      end(r, watch);
+      r.step(250, watch);
+      const tag = `${how} at f ${f.toFixed(3)}${hold ? '' : ' (no cancel-and-hold)'}`;
+      assert.equal(r.M.phase, 'idle', tag);
+      assert.ok(worstStep < 3, `${tag}: no step (worst ${worstStep.toFixed(2)} dB in a millisecond; a 6 ms glide is ≤ 2.2)`);
+      assert.ok(top <= 3 + 1e-6, `${tag}: never over the +3 dB lift (${top.toFixed(2)})`);
+      assert.ok(sh.every(p => Math.abs(p.value) < 0.05), `${tag}: both shelves flat (${sh.map(p => p.value.toFixed(2))})`);
+      assert.ok(sh.every(p => p.curves === 0), `${tag}: never a value curve on a shelf`);
+      n++;
+    }
+  }
+  assert.equal(n, 130);
+  assert.ok(!/shelf\.gain\.setValueCurveAtTime/.test(html), 'no shelf writer schedules a value curve');
+});
 test('the mix tuner names the pair ahead: a running seam\'s next is the record that has just taken the air', () => {
   const src = html.match(/function conMixPair\(\)\{[\s\S]*?\n\}/)[0];
   const tracks = [{ title: 'alpha' }, { title: 'beta' }, { title: 'gamma' }];
@@ -820,6 +975,150 @@ test('the mix tuner names the pair ahead: a running seam\'s next is the record t
   const p = run('running', 1);
   assert.ok(p.A.title === 'beta' && p.B.title === 'gamma', 'running: beta → gamma, never beta → beta (Save fix keyed the record to itself)');
   assert.match(html, /const plan = \(MIXER\.phase === 'armed' && MIXER\.plan && MIXER\.next !== -1\) \? MIXER\.plan/, 'the tuner reads the plan only while armed');
+});
+test('seamBarErr: unwrapped, in B\'s seconds, folded — a half-time pair reads the same whichever way its tempi are written', () => {
+  const p = { bpmA: 124, bpmB: 126, startA: 100, startB: 8 }, per = S.glideRates(124, 126, 0).rateB, onBar = tA => 8 + (tA - 100) * per;
+  assert.ok(Math.abs(S.seamBarErr(101, onBar(101), p)) < 1e-9, 'on its bar');
+  for (const late of [0.010, 0.30, 0.983]) assert.ok(Math.abs(S.seamBarErr(101, onBar(101) - late, p) - late) < 1e-9, late + ' s late reads ' + late + ' s (seamPhaseErr wraps 0.30 to a B 176 ms AHEAD)');
+  assert.ok(Math.abs(S.seamBarErr(101, onBar(101) + 0.02, p) + 0.02) < 1e-9, 'ahead: negative');
+  assert.ok(S.seamBarMiss(0.30, p) && S.seamBarMiss(-0.30, p) && !S.seamBarMiss(0.2, p) && !S.seamBarMiss(NaN, p), 'a miss is more than half a beat');
+  assert.ok(Math.abs(S.seamBarWrap(0.30, p) - S.seamPhaseErr(101, onBar(101) - 0.30, p)) < 1e-9, 'wrapped, it is the old phase error');
+  // folded: B's tempo written 70 or 140 against A at 140, or A written at 70 — one error, 250 ms
+  for (const [bpmA, bpmB] of [[140, 70], [140, 140], [70, 140], [70, 70]]){
+    const q = { bpmA, bpmB, startA: 50, startB: 10 }, r = S.glideRates(bpmA, bpmB, 0).rateB, tA = 50 + 3.3;
+    assert.ok(Math.abs(S.seamBarErr(tA, 10 + 3.3 * r - 0.25, q) - 0.25) < 1e-9, bpmA + '/' + bpmB + ': 250 ms late');
+    assert.ok(Math.abs(S.seamBarBeat(q) - 60 / 140 * (bpmA === 70 ? 2 : 1)) < 1e-9, 'B\'s beat, in A\'s octave');
+  }
+  assert.ok(Math.abs(S.seamPhaseErr(50 + 60 / 140, 10 + 60 / 140, { bpmA: 140, bpmB: 70, startA: 50, startB: 10 })) > 0.2, '(why: the unfolded phase reads a half-time pair on its bar half a beat out)');
+  assert.equal(S.seamBarErr(NaN, 1, p), null); assert.equal(S.seamBarErr(1, 1, { bpmA: 0, bpmB: 120 }), null);
+});
+/* the rig's B, `late` seconds of its own behind its bar (the plan's grid
+   relation), read twice by the sampler — what a start whole beats late looks like */
+function lateTake(o, late, f){
+  const r = mixerRig(o); r.arm(); r.M.fire(0);
+  const p = r.M.plan, per = S.glideRates(p.bpmA, p.bpmB, 0).rateB;
+  if (f != null) r.AE.ctx.currentTime = r.M.audioT0 + f * r.M.overlap;
+  const at = tA => p.startB + (tA - p.startA) * per - late;
+  r.read = (tA, l = late) => { r.A.a.currentTime = tA; r.B.a.currentTime = p.startB + (tA - p.startA) * per - l; r.M._sample(); };
+  r.want = at(99.96) + late;
+  if (o && o.before) o.before(r, at(99.96));
+  r.read(99.95); r.read(99.96);
+  return r;
+}
+test('the take is bar-true: a record whole beats late is sought (unheard) or rescued (heard) onto its own beat — never latched there', () => {
+  for (const [o, late] of [[{}, 0.30], [{ plan: { bpmA: 123.5, bpmB: 123.5 } }, 0.983]]){
+    const u = lateTake(o, late);
+    assert.ok(!u.M._latched && u.M._aligns === 1 && Math.abs(u.B.a.currentTime - u.want) < 1e-9, late + ' s, unheard: the take seeks it forward onto its bar · at ' + u.B.a.currentTime + ' want ' + u.want);
+    assert.ok(!(u.M._startLat > 0), '…and the learner refuses it (a start whole beats late is not a latency)');
+    const h = lateTake(o, late, 0.2);
+    assert.ok(!h.M._latched && h.M._rescued && h.M._aligns === 0 && Math.abs(h.B.a.currentTime - h.want) < 1e-9, late + ' s, heard: the one rescue, forward');
+  }
+  // on held rates the rescue aims as the take's own seek does: with the learned refill (it aimed at bare bNow + err)
+  const ios = lateTake({ held: true, before: r => { r.M._seekComp = 0.03; } }, 0.30, 0.2);
+  assert.ok(ios.M._rescued && Math.abs(ios.B.a.currentTime - (ios.want + 0.03)) < 1e-9, 'held: the rescue folds in _seekComp');
+});
+test('a bar-true miss with no lever left is latched on the wrapped error — the rescue spent, f past 0.35, or the aim off the end of the file', () => {
+  for (const [how, f, before] of [['the rescue spent', 0.2, r => { r.M._rescued = true; }], ['f past 0.35', 0.4, null],
+    ['the aim past B\'s end, unheard', null, (r, b) => { r.B.a.duration = b + 0.2; }], ['the aim past B\'s end, heard', 0.2, (r, b) => { r.B.a.duration = b + 0.2; }]]){
+    const r = lateTake({ before }, 0.30, f), stood = r.B.a.currentTime;
+    assert.ok(r.M._latched && r.M._pull === 0 && r.M._aligns === 0, how + ': latched (it never latched: the servo leaned B at its cap toward a beat it could not reach)');
+    assert.ok(r.B.a.currentTime === stood, how + ': nothing sought (a seek the file clamps is no align)');
+    r.read(99.97);
+    const beat = S.seamBarBeat(r.M.plan);
+    assert.ok(Math.abs(r.M._errs[0] - (0.30 - beat)) < 1e-9, how + ': the reads are re-windowed, and wrapped: the hold keeps the nearest beat');
+  }
+});
+test('every latch lets go of the pull — run()\'s hold of a take out of seeks too (B played the blend 15 % off and walked home from 0.852)', () => {
+  const r = mixerRig(); r.arm(); r.M.fire(0);
+  r.M._aligns = 3; r.M._pull = 0.08; r.M._errs = [0.002, 0.002, 0.002]; r.M.lastBeatCheck = -10;
+  r.at(0.1);
+  assert.ok(r.M._latched && r.M._pull === 0, 'latched with no pull');
+  assert.ok(Math.abs(r.B.a.playbackRate - 124 / 126) < 1e-9, 'B at the blend\'s rate, at once · ' + r.B.a.playbackRate);
+  // …and the sampler's own latches: on the bar, and once B is heard
+  for (const f of [null, 0.2]){
+    const q = lateTake({ before: q => { q.M._pull = 0.05; } }, f == null ? 0.001 : 0.012, f);
+    assert.ok(q.M._latched && q.M._pull === 0 && Math.abs(q.B.a.playbackRate - 124 / 126) < 1e-9, (f == null ? 'done' : 'heard') + ': latched, no pull');
+  }
+  // a miss is never latched by the hold while the sampler has a lever
+  const m = mixerRig(); m.arm(); m.M.fire(0);
+  m.M._aligns = 3; m.M._errs = [0.3, 0.3, 0.3]; m.M.lastBeatCheck = -10; m.at(0.01);
+  assert.ok(!m.M._latched, 'the hold leaves a miss to the sampler');
+});
+test('the parked deck is woken on its roll point ahead of the seam, and fire() then writes no placement seek', () => {
+  const rig = () => {
+    const r = mixerRig(); r.arm(); r.B._warmed = true;
+    let t = 0.1; r.seeks = 0;                                       // parked by the warm, half a minute ago
+    Object.defineProperty(r.B.a, 'currentTime', { get: () => t, set(v){ t = v; r.seeks++; }, configurable: true });
+    return r;
+  };
+  const r = rig(), exitAt = 99.9, roll = r.M._rollPoint(r.M.plan, exitAt);
+  r.M._wakeB(r.A, exitAt - 2.5, exitAt); assert.equal(r.seeks, 0, 'not 2.5 s out (it would be suspended again)');
+  r.M._wakeB(r.A, exitAt - 1.0, exitAt); assert.ok(r.seeks === 1 && r.B.a.currentTime === roll, 'woken on its roll point a second out');
+  r.M._wakeB(r.A, exitAt - 0.9, exitAt); assert.equal(r.seeks, 1, 'once per exit');
+  r.M._wakeB(r.A, exitAt + 0.8, exitAt + 1); assert.equal(r.seeks, 1, 'not under 0.3 s (the seek would land on fire\'s doorstep)');
+  r.M.fire(0);
+  assert.ok(r.M.phase === 'running' && r.seeks === 1, 'fire finds it there: no placement seek (a flush and a \'waiting\' on a deck about to play)');
+  // the control: a B 10 ms off its point is placed, as ever
+  const c = rig(); c.M._wakeB(c.A, exitAt - 1.0, exitAt); c.B.a.currentTime = roll - 0.010; c.seeks = 0; c.M.fire(0);
+  assert.ok(c.seeks === 1 && Math.abs(c.B.a.currentTime - roll) < 1e-9, 'a B off its point is placed');
+  // never a hand's record, a rolling deck, or a deck the warm has not parked
+  for (const [why, set] of [['a hand\'s record', q => { q.DECKS.slots[1].owner = 'hand'; }], ['rolling', q => { q.B.a.paused = false; }], ['not warmed', q => { q.B._warmed = false; }], ['a cue', q => { q.M._cue = {}; }]]){
+    const q = rig(); set(q); q.M._wakeB(q.A, exitAt - 1.0, exitAt); assert.equal(q.seeks, 0, why + ': not woken');
+  }
+});
+test('the commit\'s UI waits for the latch: fire() commits the record and draws nothing; the latch, a cancel, a hand, the end or 2.5 s draws it', () => {
+  const cm = html.slice(html.indexOf('  commitMix(i, opts){'), html.indexOf('  uncommitMix(){'));
+  assert.match(cm, /if \(opts && opts\.deferUi\) this\._mixUiDue = true;\s*else \{ this\._mixUiDue = false; this\.refreshTitle\(\); this\.renderList\(\); updateMediaSession\(\); \}/, 'commitMix: the list, title and Now Playing (37-57 ms) behind deferUi');
+  assert.match(cm, /flushMixUi\(\)\{\s*if \(!this\._mixUiDue\) return;\s*this\._mixUiDue = false;\s*this\.refreshTitle\(\);\s*this\.renderList\(\);\s*updateMediaSession\(\);/, 'flushMixUi draws it once');
+  assert.match(html, /uncommitMix\(\)\{[\s\S]{0,300}this\._mixUiDue = false;/, 'an un-commit draws its own');
+  const r = mixerRig(); r.arm(); r.M.fire(0);
+  assert.ok(r.player.deferred && !r.player.flushes, 'a beatmix\'s fire defers the UI');
+  assert.match(html, /if \(p\.type === 'beatmix'\) this\._uiT = setTimeout\(\(\) => player\.flushMixUi\(\), 2500\);/, '…with a 2.5 s backstop');
+  r.read = (tA, tB) => { r.A.a.currentTime = tA; r.B.a.currentTime = tB; r.M._sample(); };
+  const per = S.glideRates(124, 126, 0).rateB, on = tA => 0.5 + (tA - 100) * per;
+  r.read(99.95, on(99.95)); r.read(99.96, on(99.96));
+  assert.ok(r.M._latched && r.player.flushes === 1, 'drawn at the latch');
+  for (const end of ['cancel', 'yield', 'finish']){
+    const q = mixerRig(); q.arm(); q.M.fire(0); q.player.flushes = 0;
+    if (end === 'cancel') q.M.cancel('route'); else if (end === 'yield'){ q.AE.ctx.currentTime = q.M.audioT0; q.M.yield(); } else q.M.finish();
+    assert.ok(q.player.flushes >= 1, end + ' draws it');
+  }
+  const fade = mixerRig({ plan: { type: 'fade', seconds: 3 } }); fade.arm(); fade.M.fire(0);
+  assert.ok(!fade.player.deferred, 'a fade draws at once (no take to protect)');
+});
+test('fire() places B phase-true: the lead-in is carried at B\'s rate, so B is on its bar the moment it rolls', () => {
+  for (const [bpmB, lead] of [[126, 1.0], [120, 1.0], [124, 1.0], [126, 0.3]]){
+    const r = mixerRig({ plan: { bpmB, startB: 8, lead } }); r.A.a.currentTime = 100 - lead; r.arm(); r.M.fire(0);
+    const e = S.seamBarErr(r.A.a.currentTime, r.B.a.currentTime, r.M.plan);
+    assert.ok(Math.abs(e) < 1e-9, `124 → ${bpmB}, a ${lead} s lead: on its bar · ${(e * 1000).toFixed(2)} ms (one-for-one was ${(lead * (1 - 124 / bpmB) * 1000).toFixed(1)} ms out)`);
+  }
+  // a late call is still placed from where A actually is (seamEntry's slip), and never before the top of B's file
+  const late = mixerRig({ plan: { startB: 8 } }); late.A.a.currentTime = 100.114; late.arm(); late.M.fire(0);
+  assert.ok(Math.abs(S.seamBarErr(late.A.a.currentTime, late.B.a.currentTime, late.M.plan)) < 1e-9, 'a frame late: still on its bar');
+  const top = mixerRig({ plan: { bpmB: 120, startB: 0.5 } }); top.A.a.currentTime = 99.5; top.arm(); top.M.fire(0);
+  assert.ok(top.B.a.currentTime >= 0, 'never before 0:00');
+});
+test('one writer for B\'s rate: the take\'s pull, its hand-over at the latch and the hold all glide through the servo', () => {
+  const r = mixerRig(); r.arm(); r.M.fire(0);
+  const per = S.glideRates(124, 126, 0).rateB, on = tA => 0.5 + (tA - 100) * per, ctx0 = r.AE.ctx.currentTime;
+  let tA = 99.9, tB = on(tA) - 0.03, heardAt = -1;               // rolled 30 ms late: a pull's worth, unheard
+  const n0 = r.log.length;
+  for (let k = 1; k <= 400; k++){                                // 3.2 s: a read every 8 ms, a frame every 96
+    tA += 0.008; tB += 0.008 * r.B.a.playbackRate;
+    r.clock.ms += 8; r.AE.ctx.currentTime = ctx0 + k * 0.008;
+    if (heardAt < 0 && S.equalPowerXfade(r.M._fNow()).b >= 0.0631) heardAt = r.log.length;
+    r.A.a.currentTime = tA; r.B.a.currentTime = tB; r.M._sample();
+    if (k % 12 === 0) r.M.update(r.clock.ms / 1000, 0.096);
+  }
+  const cents = (a, b) => Math.abs(1200 * Math.log2(b / a)), rates = [];
+  r.log.forEach((e, i) => { if (i >= n0 && e[0] === 'rate' && e[1] === 'B') rates.push([i, e[2]]); });
+  let quiet = 0, heard = 0;
+  for (let k = 1; k < rates.length; k++){ const c = cents(rates[k - 1][1], rates[k][1]); if (rates[k][0] < heardAt) quiet = Math.max(quiet, c); else heard = Math.max(heard, c); }
+  assert.ok(r.M._latched && r.M._pull === 0, 'latched');
+  assert.ok(quiet <= 40 + 1e-6 && quiet > 0, 'the take leans through the limiter: ' + quiet.toFixed(1) + ' cents a write at most, unheard');
+  assert.ok(heard <= S.SEAM_SERVO.low.step + 1e-6, 'heard: ' + heard.toFixed(2) + ' cents a write at most (the hand-over is a deceleration, not a zeroed pull)');
+  const e = S.seamBarErr(tA, tB, r.M.plan);
+  assert.ok(Math.abs(e) < 0.003, 'on its bar: ' + (e * 1000).toFixed(2) + ' ms');
 });
 test('drift trim is proportional, clamped, and signed right', () => {
   assert.ok(S.driftTrim(0.01) > 0, 'behind → speed up');
@@ -2262,6 +2561,8 @@ test('mix technique: a running fade names the move in play, in schedule order', 
 test('mix technique: beatmix hands the bass over near the midpoint; only while running', () => {
   assert.equal(S.mixTechnique({ phase: 'running', planType: 'beatmix', pct: 20 }), 'beat-locked');
   assert.match(S.mixTechnique({ phase: 'running', planType: 'beatmix', pct: 52 }), /bass swap/);
+  assert.equal(S.mixTechnique({ phase: 'running', planType: 'beatmix', pct: 46 }), 'beat-locked', 'the quarter-beat hand-over ends on the bar line nearest the middle: not yet');
+  assert.match(S.mixTechnique({ phase: 'running', planType: 'beatmix', pct: 47.5 }), /bass swap/);
   assert.match(S.mixTechnique({ phase: 'running', planType: 'beatmix', pct: 80 }), /B leads/);
   assert.equal(S.mixTechnique({ phase: 'armed', planType: 'fade', pct: 30 }), '');   // not running → silent
 });
@@ -5399,6 +5700,102 @@ test('equalPowerXfade: constant acoustic power across the whole blend', () => {
   assert.deepEqual(S.equalPowerXfade(2), S.equalPowerXfade(1), 'clamps above 1');
 });
 
+// the bass swap's law as the AudioParam plays it: linear in dB between seamBassPlan's points
+function bassLawAt(pts, f, side){
+  for (let i = 1; i < pts.length; i++) if (f <= pts[i].f){
+    const a = pts[i - 1], b = pts[i], u = b.f > a.f ? (f - a.f) / (b.f - a.f) : 1;
+    return a[side] + (b[side] - a[side]) * u;
+  }
+  return pts[pts.length - 1][side];
+}
+const bassPlanFor = (bpmA, bpmB, beats) => {
+  const dur = beats * (60 / bpmA + 60 / bpmB) / 2;
+  return { type: 'beatmix', bpmA, bpmB, beats, startA: 100, startB: 1, seconds: dur };
+};
+test('the bass swap keeps the low end: the owner\'s lows at their solo level, power within ±1 dB outside the hand-over, the kicks\' amplitude within ±1.5 dB through it', () => {
+  assert.equal(S.BEATMIX_BASS_DUCK, -14); assert.equal(S.BEATMIX_BASS_LIFT, 3);
+  assert.deepEqual(S.seamBassDb(1, 0, 'out'), [0, -14], 'alone: flat, the other ducked');
+  assert.deepEqual(S.seamBassDb(0.1, 0.99, 'out'), [3, -14], 'the lift is capped: a deck near silence is never boosted into a bass-only ghost');
+  assert.ok(Math.abs(S.seamBassDb(0.9, 0.43, 'out')[0] + 20 * Math.log10(0.9)) < 1e-12, 'the owner makes up exactly what its fader took');
+  assert.deepEqual(S.seamBassDb(0.6, 0.8, 'in')[0], -14);
+  // at 8 and 16 beats, three tempo pairs: sampled finely through the shipped plan
+  let worstP = 0, worstA = 0, worstSolo = 0, worstLaw = 0;
+  // (on time, and a seam fired late or early: the hand-over then ends before or starts after the middle)
+  for (const [bpmA, bpmB] of [[124, 126], [128, 128], [120, 128]]) for (const beats of [8, 16]) for (const tA of [100, 100.15, 99.85]){
+    const plan = bassPlanFor(bpmA, bpmB, beats), dur = plan.seconds;
+    const h = S.seamBassHand(plan, { tA, rA: 1, dur }), pts = S.seamBassPlan(h);
+    assert.equal(pts.length, 17, 'seventeen points: linear ramps, never a value curve');
+    assert.ok(pts.every((q, i) => i === 0 || q.f > pts[i - 1].f), 'in time order');
+    assert.ok(pts.every(q => q.out <= 3 + 1e-9 && q.in <= 3 + 1e-9 && q.out >= -14 - 1e-9 && q.in >= -14 - 1e-9), 'inside [duck, lift]');
+    assert.ok(Math.abs(pts[0].out) < 1e-9 && pts[0].in === -14 && Math.abs(pts[16].in) < 1e-9 && pts[16].out === -14, 'it starts and ends where a lone record is');
+    for (let i = 0; i <= 4000; i++){
+      const f = i / 4000, gA = Math.cos(f * Math.PI / 2), gB = Math.sin(f * Math.PI / 2);
+      const la = gA * 10 ** (bassLawAt(pts, f, 'out') / 20), lb = gB * 10 ** (bassLawAt(pts, f, 'in') / 20);
+      if (f < h.f0 || f > h.f1){
+        const law = S.seamBassAt(f, h);
+        worstLaw = Math.max(worstLaw, Math.abs(bassLawAt(pts, f, 'out') - law[0]), Math.abs(bassLawAt(pts, f, 'in') - law[1]));
+        const pw = 10 * Math.log10(la * la + lb * lb);
+        worstP = Math.max(worstP, Math.abs(pw));
+        assert.ok(Math.abs(pw) <= 1, `${bpmA}→${bpmB}/${beats}: power ${pw.toFixed(2)} dB at f ${f}`);
+        // the owner's own lows sit at its solo level (the old swap left them 5-7 dB down at the middle)
+        const solo = 20 * Math.log10(f < h.f0 ? la : lb);
+        if (f > 0.02 && f < 0.98) worstSolo = Math.max(worstSolo, Math.abs(solo));
+        assert.ok(Math.abs(solo) <= (tA === 100 ? 0.5 : 1), `${bpmA}→${bpmB}/${beats}: the owner ${solo.toFixed(2)} dB from solo at f ${f}`);   // (off the middle the +3 dB cap leaves it a little under)
+      } else {
+        const amp = 20 * Math.log10(la + lb);
+        worstA = Math.max(worstA, Math.abs(amp));
+        assert.ok(Math.abs(amp) <= 1.5, `${bpmA}→${bpmB}/${beats}: beat-locked kicks ${amp.toFixed(2)} dB at f ${f} (an equal-power pair on the downbeat accented it ~3 dB)`);
+      }
+    }
+  }
+  assert.ok(worstP < 1 && worstA < 1.5 && worstSolo < 1, `worst: power ${worstP.toFixed(2)} dB, amplitude ${worstA.toFixed(2)} dB, owner ${worstSolo.toFixed(2)} dB`);
+  assert.ok(worstLaw < 0.05, `the ramps follow the law outside the window, the cap's corner included: ${worstLaw.toFixed(3)} dB (cut across, up to 0.29)`);
+  // the old swap, for the record: the owner rode its fader down — 3 dB under solo at the middle
+  assert.ok(20 * Math.log10(Math.cos(Math.PI / 4)) < -3 + 0.02);
+});
+test('the bass swap lands on A\'s bar line nearest the middle — placed from where A is and the rate it holds — and ends before it', () => {
+  const spb = bpm => 60 / bpm;
+  for (const [bpmA, bpmB] of [[124, 126], [128, 128], [120, 128]]) for (const beats of [8, 16]){
+    const plan = bassPlanFor(bpmA, bpmB, beats), dur = plan.seconds;
+    const h = S.seamBassHand(plan, { tA: 100, rA: 1, dur });
+    assert.ok(h.bar, `${bpmA}→${bpmB}/${beats}: a bar line`);
+    assert.ok(Math.abs(100 + h.fBar * dur - (100 + beats / 2 * spb(bpmA))) < 1e-9, 'A\'s bar line at the middle of its grid');
+    assert.ok(Math.abs((h.fBar - h.f1) * dur - S.SEAM_BASS_GUARD) < 1e-9 && S.SEAM_BASS_GUARD > 0, 'it ENDS a few ms before the bar line\'s transient');
+    assert.ok(Math.abs((h.f1 - h.f0) * dur - S.SEAM_BASS_HAND_BEATS * spb(bpmA)) < 1e-9 && S.SEAM_BASS_HAND_BEATS <= 0.25, 'a quarter of A\'s beat at most');
+  }
+  // f = ½ is not the downbeat when the tempos differ: the blend is the MEAN of the two beat lengths
+  { const plan = bassPlanFor(120, 128, 8), h = S.seamBassHand(plan, { tA: 100, rA: 1, dur: plan.seconds });
+    assert.ok(Math.abs((h.fBar - 0.5) * plan.seconds - 0.0625) < 1e-9, '120 → 128 over 8 beats: the middle is 62 ms before A\'s downbeat'); }
+  // a late seam (A 0.2 s past its bar line at the origin) still hands over ON the bar line
+  { const plan = bassPlanFor(124, 126, 16), h = S.seamBassHand(plan, { tA: 100.2, rA: 1, dur: plan.seconds });
+    assert.ok(h.bar && Math.abs(100.2 + h.fBar * plan.seconds - (100 + 8 * spb(124))) < 1e-9, 'late: the same bar line, earlier in the blend'); }
+  // a record held at a rate: A covers rA media seconds a second, so its downbeat comes sooner
+  for (const rA of [1.03, 0.97]){
+    const plan = bassPlanFor(124, 126, 16), h = S.seamBassHand(plan, { tA: 100, rA, dur: plan.seconds });
+    assert.ok(h.bar && Math.abs(100 + h.fBar * plan.seconds * rA - (100 + 8 * spb(124))) < 1e-9, 'at ' + rA + '×: the bar line on A\'s own clock');
+    assert.ok(Math.abs((h.f1 - h.f0) * plan.seconds - 0.25 * spb(124) / rA) < 1e-9, '…and a quarter of the beat A is actually playing');
+  }
+  // 4 and 12 beats, or a 1.25× listener over 8: the middle is not near a bar line — the nearest beat
+  for (const [beats, rA, beat] of [[4, 1, 2], [12, 1, 6], [8, 1.25, 5]]){
+    const plan = bassPlanFor(124, 124, beats), h = S.seamBassHand(plan, { tA: 100, rA, dur: plan.seconds });
+    assert.ok(!h.bar && Math.abs(100 + h.fBar * plan.seconds * rA - (100 + beat * spb(124))) < 1e-9, `${beats} beats at ${rA}×: beat ${beat}`);
+  }
+  // no usable read: it ends at the middle
+  { const h = S.seamBassHand(bassPlanFor(124, 126, 8), { tA: NaN, rA: 1 }); assert.equal(h.fBar, 0.5); assert.ok(h.f1 < 0.5); }
+  assert.equal(S.seamBassShare(0, { f0: 0.4, f1: 0.5 }), 0); assert.equal(S.seamBassShare(0.5, { f0: 0.4, f1: 0.5 }), 1);
+  assert.ok(Math.abs(S.seamBassShare(0.45, { f0: 0.4, f1: 0.5 }) - 0.5) < 1e-12, 'a raised cosine across the window');
+});
+test('a hand\'s blend: the bass belongs to the side of centre the handle is on, and a hand resting on the middle never flips it', () => {
+  assert.ok(S.SEAM_BASS_HYST > 0.02);
+  for (const own of ['out', 'in']){
+    let o = own;
+    for (let i = 0; i < 200; i++){ o = S.seamBassOwner(0.5 + 0.02 * Math.sin(i * 0.7), o); assert.equal(o, own, 'a wobble of ±0.02 around the centre'); }
+  }
+  assert.equal(S.seamBassOwner(0.55, 'out'), 'in', 'past the margin it changes sides');
+  assert.equal(S.seamBassOwner(0.45, 'in'), 'out');
+  assert.equal(S.seamBassOwner(0.3), 'out'); assert.equal(S.seamBassOwner(0.7), 'in');
+});
+
 test('seamOutHold: A at its trim is held as before; A mid-glide is ramped onto the trim across the lead-in, never stepped', () => {
   // at the trim: exactly the old hold
   assert.deepEqual(S.seamOutHold(0.8, 0.8, 10, 10.45), { ev: [['set', 0.8, 10]], from: 0.8 });
@@ -5569,7 +5966,7 @@ test('a hand\'s cue is the entry: the planner takes it, the lead-in is what the 
   assert.match(html, /lead: BEATMIX_LEAD, startB: held \? hs\.cue : undefined \}\);/, 'the late re-plan too');
   assert.equal((html.match(/if \(held && plan\.type === 'beatmix'\) plan\.lead = seamLeadAvail\(hd\.a\.buffered, plan\.startB, BEATMIX_LEAD\);/g) || []).length, 2, 'arm and MIX NOW carry the lead');
   assert.match(html, /\(seekOnly && hs\.owner === 'hand' && hs\.cue > 0 \? hs\.cue : 0\);/, '_preload parks a hand\'s record at its cue for a fade');
-  assert.match(html, /: handCue;\s*\} catch \(e\)\{\}/, 'fire() enters a fade at the cue');
+  assert.match(html, /this\._rollPoint\(p, od\.a\.currentTime\) : handCue;[\s\S]{0,400}?nd\.a\.currentTime = rollAt;/, 'fire() enters a fade at the cue');
 });
 test('the platter follows where the finger IS: timestamped samples carry its speed; the head sits on a frame at 1×; a snap ramps from nothing', () => {
   const sr = 48000, N = 128, dtB = N / sr;
@@ -5593,8 +5990,9 @@ test('the platter follows where the finger IS: timestamped samples carry its spe
   const plain = lagOf(false), timed = lagOf(true);
   assert.ok(plain > 0.008, 'reported places alone: the record runs a lead behind the finger: ' + plain.toFixed(4) + ' s');
   assert.ok(timed < plain - 0.006 && Math.abs(timed) < 0.004, 'with its times the record is carried to where the finger is: ' + timed.toFixed(4) + ' s behind (was ' + plain.toFixed(4) + ')');
-  // A PLANTED FINGER: the carry runs for one period, then the finger's frame moves to the record and the spring stops it where it is —
-  // never a spring-back (the old carry held 20 ms for 50 ms and then played 22 ms of music backwards at every stop)
+  // A PLANTED FINGER: the carry runs for one period, then the record is held where it is — never a spring-back (the old carry held
+  // 20 ms for 50 ms and then played 22 ms of music backwards at every stop) — and the finger's frame moves up to it ONCE, only when
+  // the next sample confirms the stop (moving it every period while the finger was merely quiet ran a steady drag 1.2–2.1× away)
   { const V = mk(); let t = 0; for (let b = 0; b < 60; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; }
     const from0 = V.handFrom; let x = 0, next = t; const samples = [];
     for (let b = 0; b < 60; b++){                                           // a drag at 1× for 160 ms, sampled every 16.7 ms…
@@ -5606,8 +6004,20 @@ test('the platter follows where the finger IS: timestamped samples carry its spe
     for (let b = 0; b < 60; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; minStep = Math.min(minStep, V.pos - prev); prev = V.pos; }
     assert.ok(minStep >= 0, 'the record never plays backwards after the plant: the smallest block step was ' + minStep.toFixed(1) + ' frames');
     assert.ok(V.pos - atPlant < 0.035 * sr && V.pos - atPlant > 0, 'it eases to a stop within a period and a lead of music: ' + ((V.pos - atPlant) / sr * 1000).toFixed(1) + ' ms');
-    assert.ok(V.handFrom > from0 && Math.abs(V.handTo - V.pos) < 1, 'the finger\'s frame moved to the record: its next deltas go on from where the record is');
-    assert.ok(Math.abs(V.hand) < 0.02, 'and the spring is at rest: ' + V.hand.toFixed(3)); }
+    assert.equal(V.handFrom, from0, 'a quiet finger is not a confirmed stop: its frame stays put');
+    const over = V.pendingOver;
+    assert.ok(over > 0 && Math.abs(over - (V.pos - V.handTo)) < 1, 'the overshoot is kept for the next sample to settle: ' + (over / sr * 1000).toFixed(1) + ' ms');
+    assert.ok(Math.abs(V.hand) < 0.02, 'and the spring is at rest: ' + V.hand.toFixed(3));
+    // a pixel back after the rest: the stop is confirmed, the frame moves up to the record by exactly the overshoot, once
+    const xr = 8 * 0.0167 - 0.009;
+    S_.vinylCommand(V, { op: 'handAt', x: xr, ts: t * 1000 + 7.3e6, now: t * 1000 + 7.3e6 }, t);
+    assert.ok(Math.abs(V.handFrom - from0 - over) < 1e-6 && V.pendingOver === 0, 'moved once, by the overshoot');
+    const fromSet = V.handFrom, posSet = V.pos;
+    for (let b = 0; b < 40; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; }
+    S_.vinylCommand(V, { op: 'handAt', x: xr - 0.001, ts: t * 1000 + 7.3e6, now: t * 1000 + 7.3e6 }, t);
+    for (let b = 0; b < 40; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; }
+    assert.equal(V.handFrom, fromSet, 'and a later sample moves nothing');
+    assert.ok(Math.abs((posSet - V.pos) / sr - 0.010) < 0.0015, 'the record went back the finger\'s own 10 ms, from where it stood: ' + ((posSet - V.pos) / sr * 1000).toFixed(2) + ' ms'); }
   // A STEADY DRAG rides the finger, not a staircase: the rate ripple across sixty blocks stays small (the carry saturating at a fixed 20 ms swung it 0.7–1.2× sixty times a second)
   { const V = mk(); let t = 0; for (let b = 0; b < 60; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; }
     let next = t; const t00 = t, rates = [];
@@ -5644,8 +6054,127 @@ test('the platter follows where the finger IS: timestamped samples carry its spe
   { const V = mk(); S_.vinylCommand(V, { op: 'handAt', x: -0.3 }); let t = 0;
     for (let b = 0; b < 30; b++){ S_.vinylProcess(V, inL, inL, out, out, N, t); t += dtB; }
     S_.vinylSnap(V); assert.equal(V.rateLast, V.platter.rate); }
-  assert.equal(S.PLATTER.handPeriod, 0.0167); assert.equal(S.PLATTER.handDtMin, 0.004); assert.equal(S.PLATTER.handDtMax, 0.025); assert.equal(S.PLATTER.handSlack, 0.006);
+  assert.equal(S.PLATTER.handPeriod, 0.0167); assert.equal(S.PLATTER.handDtMin, 0.004); assert.equal(S.PLATTER.handDtMax, 0.045); assert.equal(S.PLATTER.handSlack, 0.006);
+  assert.equal(S.PLATTER.handJitMax, 0.012); assert.equal(S.PLATTER.handRest, 0.1); assert.equal(S.PLATTER.handGoOn, 0.5);
   assert.ok(!/handAhead|handStill/.test(html), 'the fixed look-ahead and the 50 ms hold are gone');
+});
+test('the hand stays under the finger at any feed: 30–120 Hz, pairs in a frame, whole pixels, any sample age or audio burst — exact travel, never backwards on a forward drag, a plant settled once', () => {
+  const S_ = S, OFF = 7.3e6;
+  /* THE DEVICE. A finger at place f(t) (seconds of music; the grab at 0), sampled at `hz` — exactly, or on whole pixels (1/dpr) of a
+     jog of radius r CSS px, where an unmoved pixel is no event — dispatched raw or on `frame`s (120 Hz pairs inside 60 Hz frames),
+     `age` ms later (random in [a0, a1], in order), held through main-thread `stalls`, and heard by a worklet rendering 128-frame
+     quanta in bursts of F frames (a 1024-frame buffer is eight quanta back to back, the messages only between bursts). */
+  const rnd = seed => { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = Math.imul(a ^ (a >>> 15), a | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; };
+  const handStream = o => {
+    const F = o.F || 128, sr = F === 441 ? 44100 : 48000, R = rnd(o.seed || 1), hz = o.hz || 60;
+    const V = S_.makeVinyl(sr, 60); V.engaged = true; V.gain = 1; V.written = sr * 40; V.pos = V.written - 3 - 30 * sr;
+    S_.vinylCommand(V, { op: 'feel', lead: 0.007, tau: 0.0035 });
+    const inL = new Float32Array(128), out = new Float32Array(128);
+    let t = 5; for (let b = 0; b < 20; b++){ S_.vinylProcess(V, inL, inL, out, out, 128, t); t += 128 / sr; }
+    S_.vinylCommand(V, { op: 'grab' }, t);
+    const pos0 = V.pos, t0 = t, msgs = [];
+    let last = null, aPrev = null, xAcc = 0, fx0 = null;
+    for (let ts = R() / hz; ts <= o.T; ts += 1 / hz){
+      const ft = o.f(ts); let x, key;
+      if (o.r){
+        const th = ft / S_.VINYL_REV_SEC * 2 * Math.PI + 0.7, d = o.dpr || 1;
+        const qx = Math.round(o.r * Math.cos(th) * d) / d, qy = Math.round(o.r * Math.sin(th) * d) / d, a = Math.atan2(qy, qx);
+        key = qx + ',' + qy; if (key === last) continue;
+        if (aPrev != null) xAcc += S_.platterDelta(a, aPrev) / (2 * Math.PI) * S_.VINYL_REV_SEC;
+        aPrev = a; x = xAcc;
+      } else { key = ft; if (key === last) continue; x = ft; }
+      last = key; if (fx0 == null){ fx0 = ft; if (!o.r) x = 0; } else if (!o.r) x = ft - fx0;
+      let disp = o.frame ? Math.ceil((ts + 1e-9) * o.frame) / o.frame : ts;
+      if (o.age) disp += (o.age[0] + (o.age[1] - o.age[0]) * R()) / 1000;
+      for (const [s0, d] of (o.stalls || [])) if (disp >= s0 && disp < s0 + d) disp = s0 + d;
+      if (msgs.length && disp < msgs[msgs.length - 1].disp) disp = msgs[msgs.length - 1].disp;
+      msgs.push({ ts, x, disp });
+    }
+    const times = [], rec = [], ft = [], rate = [];
+    let k = 0, lastC = -1;
+    for (let j = 0, nQ = Math.ceil((o.T + (o.tail || 0.3)) * sr / 128); j < nQ; j++){
+      const c = Math.floor(j * 128 / F);
+      if (c !== lastC){ lastC = c;
+        while (k < msgs.length && msgs[k].disp + 0.0003 <= c * F / sr){ const m = msgs[k++]; S_.vinylCommand(V, { op: 'handAt', x: m.x, ts: m.ts * 1000 + OFF, now: m.disp * 1000 + OFF }, t); } }
+      S_.vinylProcess(V, inL, inL, out, out, 128, t); t += 128 / sr;
+      times.push(t - t0); rec.push((V.pos - pos0) / sr); ft.push(o.f(Math.min(t - t0, o.T)) - fx0); rate.push(V.platter.rate);
+    }
+    return { times, rec, ft, rate, V };
+  };
+  // a steady drag at v: the record's travel against the finger's (end to end, and the slope), its rate's ripple, and any music played backwards
+  const steady = (o, v, w0, w1) => {
+    const r = handStream(Object.assign({ f: t => v * t, T: w1 + 0.05 }, o));
+    const ix = []; r.times.forEach((t, i) => { if (t >= w0 && t <= w1) ix.push(i); });
+    const i0 = ix[0], i1 = ix[ix.length - 1], n = ix.length;
+    let mx = 0, my = 0; for (const i of ix){ mx += r.ft[i]; my += r.rec[i]; } mx /= n; my /= n;
+    let sxy = 0, sxx = 0; for (const i of ix){ sxy += (r.ft[i] - mx) * (r.rec[i] - my); sxx += (r.ft[i] - mx) ** 2; }
+    const rs = ix.map(i => r.rate[i] / v), mean = rs.reduce((a, b) => a + b, 0) / n;
+    let back = 0; for (let j = 1; j < n; j++){ const d = (r.rec[ix[j]] - r.rec[ix[j - 1]]) * Math.sign(v); if (d < 0) back -= d; }
+    return { ratio: (r.rec[i1] - r.rec[i0]) / (r.ft[i1] - r.ft[i0]), slope: sxy / sxx, sd: Math.sqrt(rs.reduce((a, b) => a + (b - mean) ** 2, 0) / n), back };
+  };
+  const tag = (o, v) => JSON.stringify(Object.assign({ v }, o, { f: undefined }));
+  // (a) EXACT STREAMS: 60 Hz, 120 Hz and 120 Hz pairs in 60 Hz frames × 128/441/512/1024-frame bursts × 0.3/1/2× both ways × age 0–12 ms (shipped: up to 2.4×)
+  let worstR = 0, worstSd = 0;
+  const ages = [[0, 0], [4, 4], [12, 12], [0, 12]];
+  for (const feed of [{ hz: 60 }, { hz: 120 }, { hz: 120, frame: 60 }]) for (const F of [128, 441, 512, 1024]) for (const av of [0.3, 1, 2]) ages.forEach((age, i) => {
+    const v = i & 1 ? -av : av, o = Object.assign({ F, age, seed: 3 + i }, feed), s = steady(o, v, 0.4, 1.6);
+    worstR = Math.max(worstR, Math.abs(s.ratio - 1)); worstSd = Math.max(worstSd, s.sd);
+    assert.ok(Math.abs(s.ratio - 1) < 0.03 && s.sd <= 0.15 && s.back === 0, tag(o, v) + ': travel ' + s.ratio.toFixed(3) + '× · ripple ' + s.sd.toFixed(3) + ' · backwards ' + (s.back * 1000).toFixed(2) + ' ms');
+  });
+  // …and the slow feeds: 30 Hz (iOS Low Power Mode, a booth drawn at 30 fps), 60 Hz pairs in 30 Hz frames, 40 and 45 Hz — a 30 Hz feed
+  // read as a finger stopping every period stopped and lunged (0.01–2×); 40/45 Hz against 1024-frame bursts alias (a sample now and
+  // then waits two bursts) and ripple a little more, never more travel; and a 60 Hz feed whose main thread keeps missing frames
+  const gappy = []; for (let s0 = 0.05, g = rnd(9); s0 < 2; s0 += 0.07 + 0.06 * g()) gappy.push([s0, 0.010 + 0.018 * g()]);
+  for (const feed of [{ hz: 30 }, { hz: 60, frame: 30 }, { hz: 40 }, { hz: 45 }, { hz: 60, frame: 60, stalls: gappy }]) for (const F of [128, 512, 1024]) [[1, [0, 12]], [-2, [8, 8]]].forEach(([v, age]) => {
+    const o = Object.assign({ F, age, seed: 5 }, feed), s = steady(o, v, 0.4, 1.6), sdMax = feed.stalls ? 0.25 : feed.hz >= 40 && F === 1024 ? 0.25 : 0.15;
+    worstR = Math.max(worstR, Math.abs(s.ratio - 1));
+    assert.ok(Math.abs(s.ratio - 1) < 0.03 && s.sd <= sdMax && s.back === 0, tag(o, v) + ': travel ' + s.ratio.toFixed(3) + '× · ripple ' + s.sd.toFixed(3) + ' · backwards ' + (s.back * 1000).toFixed(2) + ' ms');
+  });
+  // PIXEL STEPS: whole pixels of a 32 px phone jog, a 3× phone's thirds, a 110 px desktop jog; slow cueing drags to 0.05×. A slow drag over
+  // pixels is a step, a quiet spell, a step: read as stops it ran away 1.2–2.1× and played 30–118 ms a second backwards. Travel is the
+  // slope of the record against the finger (a staircase's ends are a pixel apart); nothing plays backwards
+  let worstPx = 0;
+  for (const dev of [{ r: 32, dpr: 1 }, { r: 36, dpr: 3 }, { r: 110, dpr: 1 }]) for (const feed of [{ hz: 60, frame: 60 }, { hz: 120, frame: 60 }, { hz: 30 }]) [0.05, 0.1, 0.3, 1, -2].forEach((v, i) => {
+    const o = Object.assign({ F: i & 1 ? 1024 : 128, age: [0, 4], seed: 7 }, dev, feed), s = steady(o, v, 0.4, Math.abs(v) < 0.2 ? 6 : 2);
+    worstPx = Math.max(worstPx, s.slope - 1);   // (a run away reads above 1; a slow staircase's slope wanders a little either way)
+    assert.ok(s.slope < 1.035 && s.slope > (Math.abs(v) < 0.2 ? 0.94 : 0.965) && s.back === 0, tag(o, v) + ': travel ' + s.slope.toFixed(3) + '× · backwards ' + (s.back * 1000).toFixed(2) + ' ms');
+  });
+  // (b) PLANT, REST, THEN: on again, a pixel on, a pixel back, back at speed — nothing plays backwards while the record is held,
+  // a pixel on plays nothing backwards, and a pixel or a stroke back goes back the finger's own way from where the record stood
+  // (the spring's own give, ~1 ms, aside); a still finger's repeated place is no news (o.still)
+  for (const feed of [{ hz: 60, frame: 60 }, { hz: 30 }, { hz: 120, frame: 60 }]) for (const v of [1, -2]) for (const rest of [0.15, 0.4]) for (const kind of ['on', 'px+', 'px-', 'rev']){
+    const T1 = 0.6, T2 = T1 + rest, sg = Math.sign(v), px = 0.009 * sg, Tend = T2 + (kind === 'on' || kind === 'rev' ? 0.2 : 0.01);
+    const f = t => (t = Math.min(t, Tend), t < T1 ? v * t : t < T2 ? v * T1 : kind === 'on' ? v * T1 + v * (t - T2) : kind === 'px+' ? v * T1 + px : kind === 'px-' ? v * T1 - px : v * T1 - v * (t - T2));
+    for (const F of [128, 1024]){
+      const r = handStream(Object.assign({ F, seed: 2, age: [0, 6], f, T: Tend + 0.3 }, feed)), at = tt => r.times.findIndex(x => x >= tt), jh = at(T2), Rh = r.rec[jh];
+      let held = 0; for (let j = at(T1 + 0.02); j <= jh; j++){ const d = (r.rec[j] - r.rec[j - 1]) * sg; if (d < 0) held -= d; }
+      assert.equal(held, 0, tag(feed, v) + ' ' + kind + ': nothing backwards while held');
+      if (kind === 'px+'){ let b = 0; for (let j = jh + 1; j < r.rec.length; j++){ const d = (r.rec[j] - r.rec[j - 1]) * sg; if (d < 0) b -= d; } assert.equal(b, 0, tag(feed, v) + ' a pixel on'); }
+      if (kind === 'px-' || kind === 'rev'){
+        const jm = kind === 'rev' ? at(T2 + 0.12) : r.rec.length - 1, beyond = ((Rh - r.rec[jm]) - (f(T1) - f(r.times[jm]))) * sg;
+        assert.ok(beyond < 0.0015, tag(feed, v) + ' ' + kind + ' after ' + rest + ' s: ' + (beyond * 1000).toFixed(2) + ' ms beyond the finger\'s own way back');
+      }
+    }
+  }
+  // (c) THE PLANT'S OVERSHOOT, per feed (the music the record ran on past a finger planted mid-stroke) — and a 40 ms main-thread
+  // stall just before the plant (no worse than shipped: 50 ms at 1×, 99 ms at 2×; at 30 Hz a period more)
+  const overOf = o => { const r = handStream(o), n = r.rec.length - 1; return (r.rec[n] - r.ft[n]) * 1000; };
+  for (const [feed, b1] of [[{ hz: 60 }, 40], [{ hz: 120, frame: 60 }, 42], [{ hz: 30 }, 40], [{ hz: 60, frame: 30 }, 70]]) for (const v of [1, 2]) for (const age of [[0, 0], [8, 8], [0, 12]]){
+    const w = overOf(Object.assign({ F: 128, age, seed: 3, f: t => v * Math.min(t, 0.6037), T: 1.1 }, feed));
+    assert.ok(w > 0 && w <= b1 * v, tag(feed, v) + ' age ' + age + ': a plant overshoots ' + w.toFixed(1) + ' ms');
+  }
+  for (const [feed, b1] of [[{ hz: 60 }, 50], [{ hz: 30 }, 62]]) for (const v of [1, 2]){
+    let w = 0; for (let D = 0; D <= 0.08; D += 0.008) w = Math.max(w, overOf(Object.assign({ F: 128, seed: 1, f: t => v * Math.min(t, 0.6 + D), T: 1.2, stalls: [[0.6, 0.04]] }, feed)));
+    assert.ok(w <= b1 * v * 0.99 + 0.5, tag(feed, v) + ': a 40 ms stall then a plant overshoots ' + w.toFixed(1) + ' ms');
+  }
+  assert.ok(worstR < 0.01 && worstPx < 0.035, 'worst travel error: exact ' + worstR.toFixed(4) + ', pixels ' + worstPx.toFixed(4) + ' · worst ripple ' + worstSd.toFixed(3));
+  // the new books start in makeVinyl (the worklet stringifies it: the suite and the audio thread run the same arithmetic), and a grab clears them
+  const Z = S_.makeVinyl(48000, 1);
+  assert.deepEqual([Z.handArr, Z.handGap, Z.handLat, Z.handJit, Z.handDir, Z.pendingOver, Z.handStep], [-1, 0, -1, 0, 0, 0, 0]);
+  Object.assign(Z, { handArr: 3, handGap: 0.02, handLat: 0.004, handJit: 0.003, handDir: 1, pendingOver: 900, handStep: 0.02 });
+  S_.vinylCommand(Z, { op: 'grab' });
+  assert.deepEqual([Z.handArr, Z.handGap, Z.handLat, Z.handJit, Z.handDir, Z.pendingOver, Z.handStep], [-1, 0, -1, 0, 0, 0, 0]);
+  assert.ok(S_.vinylWorkletSource().includes('S.pendingOver') && S_.vinylWorkletSource().includes('handStep: 0'), 'the worklet ships the same hand');
 });
 test('xfadeCurve: monotonic, norm-scaled, correct endpoints per side', () => {
   const out = S.xfadeCurve(0.8, 'out', 32), inc = S.xfadeCurve(0.5, 'in', 32);
@@ -5662,22 +6191,52 @@ test('xfadeCurve: monotonic, norm-scaled, correct endpoints per side', () => {
   assert.ok(S.xfadeCurve(0, 'in', 8)[7] > 0, 'a zero/garbage norm falls back to unity, never silence');
 });
 
-test('seamPhaseTrim: never seeks an audible deck; tempo-only once heard', () => {
-  // big error while the incoming is still inaudible (f≈0) → a hard align is allowed
-  const early = S.seamPhaseTrim(0.05, 0, 0.0);
-  assert.equal(early.seek, true, 'inaudible + large error → one hard align');
-  // the SAME big error once the blend is audible → never a seek, tempo trim only
-  const mid = S.seamPhaseTrim(0.05, 0, 0.35);
-  assert.equal(mid.seek, false, 'audible deck is never seeked');
-  assert.ok(mid.trim !== 0, 'it still corrects — via playbackRate');
-  // inside the deadband → hold the integrator, no thrash
-  const locked = S.seamPhaseTrim(0.001, 0.0007, 0.6);
-  assert.equal(locked.seek, false);
-  assert.equal(locked.trim, 0.0007, 'in lock: integrator only');
-  // the integrator is bounded so a persistent error can't run the tempo away
-  let ti = 0;
-  for (let k = 0; k < 500; k++) ti = S.seamPhaseTrim(0.05, ti, 0.5).trimI;
-  assert.ok(Math.abs(ti) <= 0.002 + 1e-9, 'integrator stays capped at ±0.2%');
+test('seamServo: B\'s offset is a glide — slewed per second whatever the step, capped per write and by B\'s level', () => {
+  const V = S.SEAM_SERVO, cents = (a, b) => Math.abs(1200 * Math.log2((1 + b) / (1 + a)));
+  assert.ok(S.seamServoLevel(0.03) === V.quiet && S.seamServoLevel(0.1) === V.low && S.seamServoLevel(0.5) === V.heard && S.seamServoLevel(NaN) === V.quiet, '−24 dB and −18 dB');
+  assert.ok(V.low.cap === 0.015 && V.heard.cap === 0.010 && V.quiet.cap === 0.15, 'caps: 1.5 % under −18 dB, 1 % above, the take\'s 15 % unheard');
+  // a 40 ms knock held for 40 steps of 8 ms, 100 ms, 250 ms and a 1 s stall: no write moves B more than the
+  // level's slew over the (clamped) step, nor more than its per-write cap (the old trim stepped 15-42 cents)
+  for (const [g, L] of [[0.03, V.quiet], [0.1, V.low], [0.5, V.heard]]) for (const dt of [0.008, 0.1, 0.25, 1.0]){
+    let st = {};
+    for (let k = 0; k < 40; k++){
+      const n = S.seamServo(st, 0.04, dt, g), c = cents(st.off || 0, n.off);
+      assert.ok(c <= Math.min(L.slew * Math.min(dt, V.dtMax), L.step) * 1.002 + 1e-9, `gain ${g}, step ${dt} s: ${c.toFixed(2)} cents in one write`);
+      assert.ok(Math.abs(n.off) <= L.cap + 1e-12, 'within the level\'s cap');
+      st = n;
+    }
+    if (g !== 0.03) assert.ok(st.off > 0, 'B behind → faster');
+  }
+  // the deadband: a lock at rest inside 2.5 ms is left alone; a lean under way runs on to 1 ms
+  assert.equal(S.seamServo({ off: 0, i: 0 }, 0.002, 0.1, 0.5).off, 0, '2 ms at rest: nothing');
+  const on = S.seamServo({ off: 0.001, i: 0, lean: true }, 0.0015, 0.1, 0.5);
+  assert.ok(on.lean, 'a lean under way at 1.5 ms runs on');
+  assert.ok(!S.seamServo({ off: 0.001, i: 0, lean: true }, 0.0008, 0.1, 0.5).lean, '…and is let go of under 1 ms');
+  // the law: never leaning further than the next louder level can land, with a 0.25 s reserve for a stall
+  const law = (e, slew) => { const s = slew * S.SEAM_CENT; return s * (Math.sqrt(V.reserve * V.reserve + 2 * e / s) - V.reserve); };
+  let st = { off: 0 }; for (let k = 0; k < 200; k++) st = S.seamServo(st, 0.003, 0.01, 0.1, { frozen: true });   // (the proportional lean alone)
+  assert.ok(st.off <= law(0.003, V.heard.slew) + 1e-12 && st.off > 0, 'a 3 ms error at −20 dB leans ' + (st.off * 100).toFixed(3) + ' %, what 22 cents/s lands');
+  // the take: its pull, as far as the law lets it (a 15 % pull carried a 6.3 % lean into the latch through a 270 ms gap)
+  let tk = { off: 0 }; for (let k = 0; k < 200; k++) tk = S.seamServo(tk, 0.03, 0.008, 0.01, { pull: 0.15 });
+  assert.ok(Math.abs(tk.off - law(0.03, V.low.slew)) < 1e-6, 'the take leans ' + (tk.off * 100).toFixed(2) + ' % for 30 ms, not 15 %');
+  assert.equal(S.seamServo({ off: 0.02 }, NaN, 0.008, 0.01, { pull: 0.15 }).off < 0.02, true, 'no read (a seek re-windowed them): the lean comes off');
+  // a lean beyond the level's cap (B got louder mid-lean) comes off at the quieter level's pace
+  const over = S.seamServo({ off: 0.013 }, 0.01, 0.1, 0.5);
+  assert.ok(Math.abs(cents(0.013, over.off) / Math.min(V.low.slew * 0.1, V.low.step) - 1) < 0.06 && over.off > V.heard.cap, 'over the cap: unwound at 28 cents/s toward it');
+  const skip = S.seamServo({ off: 0.05 }, 0.01, 0.1, 0.5);
+  assert.ok(Math.abs(cents(0.05, skip.off) / V.quiet.step - 1) < 0.06, '…a take\'s lean beyond the −24..−18 dB cap (a level skipped: a stall, a hand) at the take\'s own pace');
+  // starved: steps a second apart — the law plans with what one capped write per gap can land, and a reserve as long as the gap
+  let fed = {}, starved = {};
+  for (let k = 0; k < 100; k++){ fed = S.seamServo(fed, 0.01, 0.1, 0.5, { frozen: true }); starved = S.seamServo(starved, 0.01, 0.1, 0.5, { frozen: true, every: 1 }); }
+  const s5 = V.heard.step * S.SEAM_CENT, landable = s5 * (Math.sqrt(1 + 2 * 0.01 / s5) - 1);
+  assert.ok(fed.off === V.heard.cap && Math.abs(starved.off - landable) < 1e-9, 'a second a step: ' + (starved.off * 100).toFixed(3) + ' % (what 5 cents a second lands, a second in reserve), not ' + (fed.off * 100).toFixed(2) + ' %');
+  // the integrator: learns only near the lock, frozen in the take, on held rates and inside the deadband
+  assert.ok(S.seamServo({ off: 0, i: 0, lean: true }, 0.003, 0.1, 0.5).i > 0, 'learns at 3 ms');
+  assert.equal(S.seamServo({ off: 0, i: 0, lean: true }, 0.02, 0.1, 0.5).i, 0, 'not from a 20 ms knock (it overshot each knock by ~2.5 ms)');
+  assert.equal(S.seamServo({ off: 0, i: 0, lean: true }, 0.003, 0.1, 0.5, { frozen: true }).i, 0, 'held rates: frozen');
+  assert.equal(S.seamServo({ off: 0, i: 0 }, 0.003, 0.1, 0.01, { pull: 0.01 }).i, 0, 'the take: frozen');
+  assert.equal(S.seamServo({ off: 0.0005, i: 0.0005 }, 0.002, 0.1, 0.5).i, 0.0005, 'inside the deadband: held');
+  assert.equal(S.seamServo({ off: 0.0004, i: 0.0004 }, NaN, 0.1, 0.5).off, 0.0004, 'no read: the learned trim alone');
 });
 
 test('seamPhaseErr: one pair of reads → the wrapped beat-phase error, B-behind positive', () => {
@@ -5707,14 +6266,42 @@ test('seamTake: seek far misses, pull near ones, latch when done or once B can b
   assert.equal(S.seamTake(NaN, 0, 0).act, 'latch');
 });
 
-test('seamNudge: nothing for a held lock, a bounded push for a knocked one', () => {
-  assert.equal(S.seamNudge(0.004, 124), 0, 'a few ms is the fine servo\'s');
-  const spb = 60 / 124;
-  assert.ok(Math.abs(S.seamNudge(0.02, 124) - 0.02 / (2 * spb)) < 1e-12, 'half the error per beat');
-  assert.ok(S.seamNudge(-0.02, 124) < 0, 'B ahead → slower');
-  assert.equal(S.seamNudge(0.2, 124), 0.03, 'capped at 3 % — a push, not a pitch bend');
-  assert.equal(S.seamNudge(-0.2, 124), -0.03);
-  assert.equal(S.seamNudge(0.02, 0), 0, 'no tempo, no nudge');
+/* the servo in closed loop: B's error integrates its offset every millisecond;
+   reads every readEvery (the median of the last 100 ms, less what the offset
+   has done since — as _servoStep reads them), the servo stepped ~10 Hz or as
+   slowly as the reads come */
+function servoSim({ knock = 0.02, readEvery = 0.008, gainB = 0.1, secs = 8, tempo = 0 }){
+  const med = a => { const q = [...a].sort((x, y) => x - y), m = q.length >> 1; return q.length % 2 ? q[m] : (q[m - 1] + q[m]) / 2; };
+  let err = knock, st = {}, reads = [], last = 0, nextRead = 0, nextStep = 0, clear = null, over = 0, swing = 0, worst = 0;
+  const offs = [];
+  for (let k = 0; k <= secs * 1000; k++){
+    const t = k / 1000;
+    err += (tempo - (st.off || 0)) * 0.001;
+    if (t >= nextRead){ reads.push([t, err]); nextRead = t + readEvery; }
+    if (t >= nextStep){
+      const t1 = reads[reads.length - 1][0], e = med(reads.filter(r => r[0] >= t1 - 0.1).map(r => r[1])) - (st.off || 0) * (t - t1);
+      st = S.seamServo(st, e, t - last, gainB); last = t; nextStep = t + Math.max(0.1, readEvery); offs.push([t, st.off]);
+    }
+    if (Math.abs(err) > 0.003) clear = null; else if (clear == null) clear = t;
+    if (knock && Math.sign(err) !== Math.sign(knock)) over = Math.max(over, Math.abs(err));
+    if (t > 1) worst = Math.max(worst, Math.abs(err));
+  }
+  for (let x = 0; x < offs.length; x++) for (let y = x + 1; y < offs.length && offs[y][0] - offs[x][0] <= 0.1 + 1e-9; y++)
+    swing = Math.max(swing, Math.abs(1200 * Math.log2((1 + offs[y][1]) / (1 + offs[x][1]))));
+  return { beats: clear == null ? Infinity : clear / (60 / 126), over, swing, worst, i: st.i };
+}
+test('the servo clears a knock as a glide: 20 ms under −18 dB and at full level, reads every 8, 50 and 300 ms', () => {
+  for (const [gainB, within] of [[0.1, 4.5], [0.5, 5.5]]) for (const readEvery of [0.008, 0.05, 0.3]){
+    const r = servoSim({ readEvery, gainB }), at = `gain ${gainB}, reads every ${readEvery * 1000} ms`;
+    assert.ok(r.beats <= within, `${at}: under 3 ms after ${r.beats.toFixed(2)} beats`);
+    assert.ok(r.over < 0.0015, `${at}: overshoot ${(r.over * 1000).toFixed(2)} ms`);
+    assert.ok(r.swing <= 3, `${at}: ${r.swing.toFixed(2)} cents in any 100 ms (the old trim stepped 15-42)`);
+  }
+  // a grid a little off tempo is held inside 3 ms, and learned by the integrator
+  for (const tempo of [0.0008, 0.003]){
+    const r = servoSim({ knock: 0, tempo, gainB: 0.5, secs: 20 });
+    assert.ok(r.worst < 0.003 && Math.abs(r.i - tempo) < tempo * 0.25, `${tempo * 100} % off: worst ${(r.worst * 1000).toFixed(2)} ms, learned ${(r.i * 100).toFixed(3)} %`);
+  }
 });
 
 // ---- ready means ready: no seam starts on a stream that can't carry it ----
@@ -7547,11 +8134,18 @@ test('fxEqToggle: a pad that is already doing what it is asked to do undoes it',
 });
 
 // ---------------------------------------------------------------- the room changes hands with the music
-test('seamSceneCue: a beatmix cues the room on the bass swap, sized to it', () => {
+test('seamSceneCue: a beatmix cues the room on the bass swap\'s bar line; the picture keeps its own two beats', () => {
   const c = S.seamSceneCue({ plan: { type: 'beatmix', seconds: 8, bpmA: 124, bpmB: 126 }, overlap: 8, auto: true, dwell: 30 });
   assert.equal(c.fire, true); assert.equal(c.big, true);
-  assert.ok(Math.abs(c.delay - 4) < 1e-9, 'the midpoint of the blend');
+  assert.ok(Math.abs(c.delay - 4) < 1e-9, 'no hand-over placed: the midpoint of the blend');
   assert.ok(Math.abs(c.dur - 2 * 60 / 126) < 1e-9, 'two beats of the incoming tempo: ' + c.dur);
+  // the seam placed the bass swap on A's bar line (seamBassHand): the room changes on it
+  const plan = { type: 'beatmix', bpmA: 120, bpmB: 128, beats: 8, startA: 100, seconds: 3.875 };
+  const hand = S.seamBassHand(plan, { tA: 100, rA: 1, dur: 3.875 });
+  const h = S.seamSceneCue({ plan, overlap: 3.875, hand, auto: true, dwell: 30 });
+  assert.ok(Math.abs(h.delay - 2) < 1e-9, 'on A\'s downbeat, 62 ms after the middle: ' + h.delay);
+  assert.ok(Math.abs(h.dur - 2 * 60 / 128) < 1e-9, 'its own two beats');
+  assert.match(html, /SEGUE\.cueSeam\(p, this\.overlap, seamT0, this\._bassHand\);/, 'fire() hands the placement to the room');
 });
 test('seamSceneCue: a fade cues where the incoming takes over; a gapless join is a quiet dissolve or nothing', () => {
   const f = S.seamSceneCue({ plan: { type: 'fade', seconds: 3 }, auto: true, dwell: 30 });
@@ -13037,7 +13631,7 @@ test('the decks in the player: slots by identity, the restore onto the idle deck
   const mixer = html.slice(html.indexOf('const MIXER = {'), html.indexOf('/* hidden tabs get no rAF'));
   assert.ok(mixer.includes("this._pA = (typeof DECKS !== 'undefined') ? DECKS.pitch(AE.active) : 1;"), 'R13: the on-air pitch is read at fire');
   assert.ok(mixer.includes('od.a.playbackRate = this._lastRateA = deckRate(g.rateA * k * SPEED.rate);') && mixer.includes('nd.a.playbackRate = this._lastRateB = deckRate(g.rateB * k * SPEED.rate);'), 'R13: fire carries it');
-  assert.ok(mixer.includes('k = seamPitchCarry(this._pA, 0);') && mixer.includes('const rA = deckRate(g.rateA * k * SPEED.rate), rB = deckRate(g.rateB * (1 + this.trim + (this._pull || 0)) * k * SPEED.rate);'), 'R13: the blend holds the on-air pitch (the incoming comes home in finish, through _homeStart)');
+  assert.ok(mixer.includes('k = seamPitchCarry(this._pA, 0);') && mixer.includes('const rA = deckRate(g.rateA * k * SPEED.rate), rB = deckRate(g.rateB * (1 + this.trim) * k * SPEED.rate);'), 'R13: the blend holds the on-air pitch (the incoming comes home in finish, through _homeStart)');
   assert.equal((mixer.match(/this\._lastRateA = this\._lastRateB = 1; this\._pA = 1;/g) || []).length, 2, 'R13: finish and cancel let it go');
   assert.ok(mixer.includes('const fresh = ws.rec !== had;') && mixer.includes('if (fresh){ const mB = mixOf(B); ws.cue = (mB && mB.in && mB.in.start) || 0; }'), 'R29: the auto-DJ\'s record gets its own cue');
   assert.ok(mixer.includes('if (fresh && nd.a.paused){\n      { const r = deckRate(SPEED.rate); try { if (nd.a.playbackRate !== r) nd.a.playbackRate = r; } catch (e){} }\n      setPitchLock(nd.a, SPEED.keyLock);'),
@@ -13847,7 +14441,7 @@ test('the cued deck in the player: parked by the warm, rolled silent, skipped by
   const fire = mixer.slice(mixer.indexOf('  fire(now){'), mixer.indexOf('  setVolumes(f){'));
   assert.ok(fire.includes('let cue = this._cueHolds(p, od, nd) ? this._cue : null;'), 'fire asks the cue first');
   assert.ok(fire.includes("if (this._cue && !cue) this._uncue('missed at fire', { park: false });"), 'a cue that does not hold falls back to the placement path');
-  assert.ok(fire.includes('if (!cue) try {\n      nd.a.currentTime = p.type === \'beatmix\''), 'no placement seek for a cue');
+  assert.ok(fire.includes("if (!cue && !(p.type === 'beatmix' && Math.abs(nd.a.currentTime - rollAt) < SEAM_WAKE_TOL)) try {\n      nd.a.currentTime = rollAt;"), 'no placement seek for a cue (nor for a B the wake has parked on its roll point)');
   assert.ok(fire.includes('if (!cue) nd.a.play().catch('), 'no play() for a cue');
   assert.ok(fire.includes('this._firstErr = !cue;'), 'a cue\'s first error is no start latency');
   assert.ok(fire.includes("if (cue){ this._uncue('deferred'); cue = null; }") && fire.includes('this._cueDone = false;'), 'a deferred seam re-cues');
@@ -13968,7 +14562,7 @@ test('the mixer on held rates: the take seeks with the learned refill, and a pul
   const smp = html.slice(html.indexOf('  _sample(){'), html.indexOf('  // where the seam is, for the sampler'));
   assert.ok(smp.includes('const held = ratesHeld();'), 'the sampler asks the one decider');
   assert.ok(smp.includes('{ tau, seekAbove: IOS_SEAM_SEEK, done: IOS_SEAM_SEEK, maxSeeks: IOS_SEAM_SEEKS }'), 'held: the seek take');
-  assert.ok(smp.includes("} else if (take.act === 'pull' && !held){"), 'held: an inert pull is a latch');
+  assert.ok(smp.includes("if (take.act !== 'latch' && !held){"), 'held: an inert pull is a latch');
   assert.ok(smp.includes('bNow + errSec + (held ? (this._seekComp || 0) : 0)'), 'held: the refill folded into the aim');
 });
 test('a refused seam start holds the auto-DJ off that record: no re-arm, no commit/uncommit churn until a new record is on air', () => {
