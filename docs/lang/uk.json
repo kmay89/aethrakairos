@@ -481,6 +481,7 @@
  "Kept in this browser only — nothing transmits, ever.": "Зберігається лише в цьому браузері — нічого не передається, ніколи.",
  "Update ready": "Оновлення готове",
  "⚡ SHOW is on — nothing ever applies by itself during a set.": "⚡ SHOW увімкнено — під час сету нічого не застосовується саме.",
+ "The stage is lit — nothing applies by itself while screens are watching. Update now applies it at once; the screens will drop and need reconnecting.": "Сцена світиться — поки екрани дивляться, нічого не застосовується саме. «Оновити зараз» застосує оновлення одразу; екрани від’єднаються, і їх доведеться під’єднати знову.",
  "Applying saves your place first — everything restores, music resumes paused where it was.": "При застосуванні спершу зберігається твоє місце — усе відновлюється, музика продовжує на паузі там, де була.",
  "Later": "Пізніше",
  "After this track": "Після цього треку",

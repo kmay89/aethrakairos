@@ -481,6 +481,7 @@
  "Kept in this browser only — nothing transmits, ever.": "오직 이 브라우저에만 보관돼요 — 아무것도, 결코 전송되지 않아요.",
  "Update ready": "업데이트 준비됨",
  "⚡ SHOW is on — nothing ever applies by itself during a set.": "⚡ SHOW가 켜져 있어요 — 세션 중에는 아무것도 저절로 적용되지 않아요.",
+ "The stage is lit — nothing applies by itself while screens are watching. Update now applies it at once; the screens will drop and need reconnecting.": "스테이지가 켜져 있어요 — 화면들이 보고 있는 동안에는 아무것도 저절로 적용되지 않아요. '지금 업데이트'를 누르면 바로 적용되지만, 화면 연결이 끊겨 다시 연결해야 해요.",
  "Applying saves your place first — everything restores, music resumes paused where it was.": "적용하면 먼저 당신의 위치를 저장해요 — 모든 게 복원되고, 음악은 있던 자리에서 일시정지 상태로 돌아와요.",
  "Later": "나중에",
  "After this track": "이 트랙 다음에",

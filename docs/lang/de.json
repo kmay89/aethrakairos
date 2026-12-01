@@ -481,6 +481,7 @@
  "Kept in this browser only — nothing transmits, ever.": "Wird nur in diesem Browser gespeichert — nichts wird je übertragen.",
  "Update ready": "Aktualisierung bereit",
  "⚡ SHOW is on — nothing ever applies by itself during a set.": "⚡ SHOW ist aktiv — während einer Session wird nie etwas von selbst angewendet.",
+ "The stage is lit — nothing applies by itself while screens are watching. Update now applies it at once; the screens will drop and need reconnecting.": "Die Bühne leuchtet — solange Bildschirme zuschauen, wird nichts von selbst angewendet. „Jetzt aktualisieren“ wendet es sofort an; die Bildschirme fallen dann weg und müssen neu verbunden werden.",
  "Applying saves your place first — everything restores, music resumes paused where it was.": "Anwenden sichert zuerst deinen Stand — alles wird wiederhergestellt, die Musik setzt pausiert dort fort, wo sie war.",
  "Later": "Später",
  "After this track": "Nach diesem Track",

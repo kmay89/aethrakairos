@@ -481,6 +481,7 @@
  "Kept in this browser only — nothing transmits, ever.": "Yalnızca bu tarayıcıda tutulur — hiçbir zaman hiçbir şey iletilmez.",
  "Update ready": "Güncelleme hazır",
  "⚡ SHOW is on — nothing ever applies by itself during a set.": "⚡ SHOW açık — bir seans sırasında hiçbir şey kendiliğinden uygulanmaz.",
+ "The stage is lit — nothing applies by itself while screens are watching. Update now applies it at once; the screens will drop and need reconnecting.": "Sahne ışıklar içinde — ekranlar izlerken hiçbir şey kendiliğinden uygulanmaz. “Şimdi güncelle” hemen uygular; ekranların bağlantısı düşer ve yeniden bağlanmaları gerekir.",
  "Applying saves your place first — everything restores, music resumes paused where it was.": "Uygulamak önce yerini kaydeder — her şey geri gelir, müzik kaldığı yerde duraklatılmış olarak devam eder.",
  "Later": "Sonra",
  "After this track": "Bu parçadan sonra",

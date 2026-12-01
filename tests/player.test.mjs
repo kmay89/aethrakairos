@@ -91,7 +91,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' CREATURE_FORMS, creatureGenome, creatureSeed, BARKLEY, BARKLEY_REGIMES, barkleyStep,' +
   ' EIGEN, EIGEN_LESSONS, eigenDot, eigenTql2, eigenLanczos, eigenSolve, eigenOccupation, eigenTimeUnit,' +
   ' colorScheme, schemeChord, warmTilt, actWarmth, ACT_WARMTH, WARM_MAX_DEG,' +
-  ' UP_EST, updateProgress, updateEstimate, updateWatchdogStep,' +
+  ' UP_EST, updateProgress, updateEstimate, updateWatchdogStep, offerSource,' +
   ' UP_SNOOZE_MS, UP_NAG_CAP, UP_APPLY_CAP, UP_QUIET_MS, updateReminder, ACT_CAP, activityPush, activityAgo,' +
   ' SKINS, skinResolve, skinHexRgb, skinCss,' +
   ' WARM_HUES, warmHue, warmBlend, WARM_PULL, warmDeal, togetherness, warmSpark, beatGrace, SCENE_SIGS, sceneSig,' +
@@ -4165,6 +4165,64 @@ test('updateGate: a DJ in the booth is not a quiet room, and a hidden page never
   for (const k of ['BOOTH.open', "s.owner === 'hand'", 'VINYL.engaged', 'LOOPER.engaged()', 'FX.loop', "MIXER.phase === 'running'", "DECKROUTE.phase !== 'direct'"])
     assert.ok(body.includes(k), 'boothInUse reads ' + k);
 });
+test('updateGate: a booth driving stage screens, wired screens or a crowd never reloads itself', () => {
+  /* nothing plays on the booth while it drives a room's screens, so every
+     listener gate read "quiet", the page reloaded, and every screen went dark */
+  assert.equal(S.updateGate({ ready: true, stage: true, quietFor: 3e5, touchedAgo: 1e5, now: 1 }), 'wait');
+  assert.equal(S.updateGate({ ready: true, stage: true, armed: 'afterTrack', trackChanged: true, quietFor: 3e5, touchedAgo: 1e5, now: 1 }), 'wait',
+    'not even "after this track": the boundary does not make the screens reconnect');
+  // stage:false is exactly today's gate, verdict for verdict
+  const keys = { playing: [false, true], quietFor: [0, 3e5], touchedAgo: [0, 1e5], armed: ['', 'afterTrack'],
+    trackChanged: [false, true], show: [false, true], busy: [false, true], booth: [false, true], hidden: [false, true],
+    applies: [0, S.UP_APPLY_CAP], snoozedUntil: [0, 9e9], native: [false, true], requested: [false, true] };
+  const names = Object.keys(keys);
+  for (let m = 0; m < (1 << names.length); m++){
+    const o = { ready: true, now: 1 };
+    names.forEach((k, i) => { o[k] = keys[k][(m >> i) & 1]; });
+    assert.equal(S.updateGate({ ...o, stage: false }), S.updateGate(o), 'stage:false changes nothing: ' + JSON.stringify(o));
+  }
+  assert.equal(S.UP_APPLY_CAP, 3, 'the loop brake is unchanged');
+  // wired after the booth, read live, and said on the card
+  assert.match(html, /booth: boothInUse\(\),\s*hidden: !!document\.hidden,\s*stage: stageInUse\(\),/, 'autoApplyVerdict feeds the stage');
+  assert.match(html, /if \(o\.booth\) return 'wait';\s*\/\*[\s\S]*?\*\/\s*if \(o\.stage\) return 'wait';\s*if \(o\.armed === 'afterTrack'\)/, 'checked after the booth, before the wish');
+  const si = html.indexOf('function stageInUse(){');
+  assert.ok(si > 0, 'stageInUse exists');
+  const src = html.slice(si, html.indexOf('\n}\n', si) + 3);
+  assert.doesNotMatch(src, /peers\.size/, 'never the raw peer map: it refills from screens still saying here');
+  assert.doesNotMatch(src, /tuned/, 'a phone tuned to a crowd rejoins by its own address');
+  const run = (stage, wire, crowd, native) => new Function('STAGE', 'WIRE', 'CROWD', 'NATIVE', src + '\nreturn stageInUse();')(
+    Object.assign({ on: true, screen: () => false, live: () => 0, pips: [], wins: [], placed: {}, peers: new Map([['s1', {}], ['s2', {}]]) }, stage),
+    Object.assign({ code: null, count: () => 0 }, wire), Object.assign({ on: false, tuned: false }, crowd),
+    Object.assign({ ready: () => false }, native));
+  assert.equal(run({}), false, 'a stage with nothing lit (the peer map is full of stale entries) does not hold');
+  assert.equal(run({ on: false, live: () => 2 }), false, 'no stage, no hold');
+  assert.equal(run({ live: () => 1 }), true, 'a screen heard from');
+  assert.equal(run({ pips: [{}] }), true, 'a corner window');
+  assert.equal(run({ wins: [{ closed: false }] }), true, 'a stage window of ours, still open, before it has spoken');
+  /* A WINDOW SHUT BY ITS OWN CLOSE BOX sends 'screen-gone', which drops the
+     peer and nothing else: STAGE.on and STAGE.placed stay set until Stage off,
+     and counting the placed entry held every update for the rest of the night. */
+  assert.equal(run({ wins: [{ closed: true }], placed: { s1: { display: 1 } } }), false,
+    'a placed monitor whose window was closed is not a screen');
+  assert.equal(run({ wins: [{ closed: true }, { closed: false }], placed: { s1: { display: 1 }, s2: { display: 2 } } }), true,
+    '…while one still open is');
+  assert.equal(run({ placed: { s1: { display: 1 } } }, {}, {}, { ready: () => true }), true,
+    'the shell\'s monitors count: it stops the stage itself when one closes');
+  assert.equal(run({}, { code: 'ABCD' }), true, 'a wire code out with nobody joined yet still holds — it is being read aloud');
+  assert.equal(run({}, { count: () => 1 }), true, 'a screen joined over the wire');
+  assert.equal(run({ on: false }, {}, { on: true }), true, 'a crowd following the pulse');
+  assert.equal(run({ on: false }, {}, { tuned: true }), false, 'a phone in the crowd is not a booth');
+  assert.equal(run({ screen: () => true, live: () => 1 }), false, 'a stage screen is answered in autoApplyVerdict, not here');
+  // the card says why nothing lands by itself, and what a tap costs
+  const note = 'The stage is lit — nothing applies by itself while screens are watching. Update now applies it at once; the screens will drop and need reconnecting.';
+  assert.ok(html.includes('<div class="up-fine" id="upStageNote" hidden>' + note + '</div>'), 'the static note, beside the SHOW note');
+  assert.match(html, /const stageNote = document\.getElementById\('upStageNote'\);\s*if \(stageNote\) stageNote\.hidden = UPDATE\.source === 'native' \|\| !stageInUse\(\);/);
+  assert.match(html, /for \(const id of \['upDeferNote', 'upShowNote', 'upStageNote', 'upApplyNote', 'upLater', 'upAfter', 'upNow'\]\)/, '"up to date" hides it');
+  for (const f of readdirSync(join(root, 'docs/lang')).filter(f => f.endsWith('.json'))){
+    const pack = JSON.parse(readFileSync(join(root, 'docs/lang', f), 'utf8'));
+    assert.ok(typeof pack[note] === 'string' && pack[note] && pack[note] !== note, f + ' translates the stage note');
+  }
+});
 test('the update flow in the player: the quiet is counted from boot, coming back is a touch, a hand\'s record is music', () => {
   const up = html.slice(html.indexOf('const UPDATE = {'), html.indexOf('const UPDATE = {') + 4000);
   assert.match(up, /_bootAt: Date\.now\(\),\s*_lastTouchAt: Date\.now\(\),[^\n]*\n\s*_lastPlayingAt: Date\.now\(\),/, 'a fresh page is quiet SINCE BOOT, not quiet forever (it reloaded itself seconds after painting)');
@@ -4244,6 +4302,24 @@ test('updateGate + updateOffer: the Mac app is a different artefact, asked for b
     'an unnamed native claim is not a claim');
   const key = S.updateOfferKey('native-0.1.1', '0.2.0');
   assert.equal(S.updateOffer({ source: 'native', build: '0.2.0', running: run, key, tried: key }), 'applied');
+});
+test('the Mac button opens a new tab and never navigates the player', () => {
+  /* window.open(…, 'noopener') returns null by spec, so its "blocked" fallback —
+     location.href = 'mac.html' — ran on EVERY click and took the set with it.
+     The handler is a synchronous anchor click now, with nothing to fall back to. */
+  const at = html.indexOf("el.btnInstall.addEventListener('click', () => {");
+  assert.ok(at > 0, 'the handler is where it was');
+  const src = html.slice(at, html.indexOf('\n});', at));
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  assert.doesNotMatch(code, /location\s*\.|location\s*=/, 'the player tab is never navigated');
+  assert.doesNotMatch(code, /window\.open\(/, 'no window.open: its null is the spec, not a block');
+  assert.doesNotMatch(code, /\bawait\b/, 'nothing awaited before the click — the gesture must still be on the stack');
+  assert.match(code, /if \(IS_MAC\)\{\s*const a = document\.createElement\('a'\);\s*a\.href = 'mac\.html'; a\.target = '_blank'; a\.rel = 'noopener';[\s\S]*?document\.body\.appendChild\(a\);\s*a\.click\(\);\s*a\.remove\(\);\s*return;\s*\}/,
+    'an anchor, target=_blank rel=noopener, appended, clicked and removed — the promo card\'s own pattern');
+  // the PWA branch and the shell's exclusions are untouched
+  assert.match(code, /if \(!deferredInstall\) return;\s*deferredInstall\.prompt\(\);/);
+  assert.match(html, /const IS_MAC = !IS_IOS && !IS_NATIVE && /);
+  assert.match(html, /if \(IS_NATIVE\) return;\s*\/\/ the shell IS the install/);
 });
 test('stageGrid: a row is what a stage is, until a row becomes a slit', () => {
   assert.deepEqual(S.stageGrid(1), { cols: 1, rows: 1 });
@@ -5556,6 +5632,75 @@ test('updateOfferKey: two claims about the same swap are one string', () => {
     'the build we are running is half of what an offer IS');
   assert.notEqual(S.updateOfferKey('aaaa', 'bbbb'), S.updateOfferKey('aaaa', 'cccc'));
   assert.equal(typeof S.updateOfferKey(null, undefined), 'string', 'garbage still keys');
+});
+test('offerSource: a worker offer outranks a later claim only while a worker really waits', () => {
+  /* a sibling's tap — or a tab opened after the deploy, handing the worker over
+     quietly at launch — left this tab on 'worker' with nothing waiting: ready()
+     false, the badge dead, the verified shell unreachable but by a reload */
+  assert.equal(S.offerSource('worker', 'shell', true), 'worker', 'still waiting: the worker is the swap');
+  assert.equal(S.offerSource('worker', 'shell', false), 'shell', 'handed over elsewhere: the shell names it');
+  assert.equal(S.offerSource('worker', 'worker', false), 'worker');
+  for (const prev of ['', 'shell', 'native', undefined])
+    for (const w of [true, false])
+      assert.equal(S.offerSource(prev, 'shell', w), 'shell', 'only a worker is sticky: ' + prev + '/' + w);
+  assert.equal(S.offerSource('', 'worker', true), 'worker');
+  // raiseOffer asks it with the live registration, and repaints after
+  const ro = html.slice(html.indexOf('function raiseOffer(source, build, print){'), html.indexOf('function maybeAutoApply(){'));
+  assert.match(ro, /if \(source\) UPDATE\.source = offerSource\(UPDATE\.source, source, !!\(swReg && swReg\.waiting\)\);/);
+  assert.match(ro, /UPDATE\.paint\(\);\s*\}\s*$/, 'the dot comes back: raiseOffer still ends in a repaint');
+  // offline, a parked worker is still offered by name only while it truly waits
+  assert.match(html, /if \(source === 'worker' && swReg && swReg\.waiting\s*&& updateOfferKey\(MB8_BUILD, 'worker'\) !== UPDATE\.tried\) raiseOffer\('worker', '', ''\);/);
+});
+test('sw.js revalidateShell: an equal strong ETag answers before any body is read', async () => {
+  /* every check read the 4 MB shell as two UTF-16 strings plus three tee'd
+     clones just to learn nothing had changed — ~30 MB transient on a phone,
+     even on a 304. The real worker runs here against a stubbed cache and fetch. */
+  const sw = readFileSync(join(root, 'docs/sw.js'), 'utf8');
+  const shell = b => "<!doctype html><script>const MB8_BUILD = '" + b + "';</script>";
+  async function check({ fresh, freshTag, cachedBody, cachedTag, ct = 'text/html; charset=utf-8' }){
+    const n = { text: 0, clone: 0, cancel: 0, put: [], msg: [] };
+    const res = (body, tag, type) => {
+      const r = { ok: true, status: 200,
+        headers: { get: k => ({ 'content-type': type, etag: tag || null })[k.toLowerCase()] ?? null },
+        body: { cancel(){ n.cancel++; return Promise.resolve(); } },
+        clone(){ n.clone++; return res(body, tag, type); },
+        async text(){ n.text++; return body; } };
+      return r;
+    };
+    const store = new Map();
+    if (cachedBody != null) store.set('./index.html', res(cachedBody, cachedTag, 'text/html'));
+    const cache = { match: async u => store.get(u), put: async (u) => { n.put.push(u); } };
+    const ctx = vm.createContext({
+      self: { addEventListener(){}, clients: { matchAll: async () => [{ postMessage: m => n.msg.push(m) }] } },
+      caches: { open: async () => cache, keys: async () => [] },
+      fetch: async () => res(fresh, freshTag, ct), Request: function (u){ this.url = u; },
+      Promise, RegExp, String, console,
+    });
+    vm.runInContext(sw, ctx);
+    await ctx.revalidateShell();
+    return n;
+  }
+  const A = shell('aaaa111111'), B = shell('bbbb222222');
+  let n = await check({ fresh: A, freshTag: '"sha-a"', cachedBody: A, cachedTag: '"sha-a"' });
+  assert.deepEqual([n.text, n.clone, n.put.length, n.msg.length, n.cancel], [0, 0, 0, 0, 1],
+    'same strong ETag: no text(), no clone, no put, no word — the unread body is cancelled');
+  for (const [fresh, cached] of [['W/"sha-a"', 'W/"sha-a"'], ['', ''], ['"sha-a"', ''], ['', '"sha-a"']]){
+    n = await check({ fresh: A, freshTag: fresh, cachedBody: A, cachedTag: cached });
+    assert.deepEqual([n.text, n.put.length, n.msg.length, n.cancel], [2, 0, 0, 0], 'weak or missing ETag: the byte compare, as before (' + fresh + '|' + cached + ')');
+  }
+  n = await check({ fresh: B, freshTag: '"sha-b"', cachedBody: A, cachedTag: '"sha-a"' });
+  assert.deepEqual(n.put, ['./index.html', './'], 'a moved strong ETag recaches');
+  assert.equal(n.msg.length, 1, '…and announces');
+  assert.equal(n.msg[0].type, 'SHELL_FRESH');
+  assert.equal(n.msg[0].build, 'bbbb222222');
+  n = await check({ fresh: B, freshTag: '"sha-a"', cachedBody: A, cachedTag: 'W/"sha-a"' });
+  assert.equal(n.msg.length, 1, 'a weak cached tag never vouches for new bytes');
+  n = await check({ fresh: A, freshTag: '"sha-a"', cachedBody: null });
+  assert.deepEqual([n.put.length, n.msg.length], [2, 0], 'a cold cache is populated quietly — no reference, no verdict');
+  n = await check({ fresh: '<html>captive portal</html>', freshTag: '"x"', cachedBody: A, cachedTag: '"sha-a"' });
+  assert.deepEqual([n.put.length, n.msg.length], [0, 0], 'a page without the build marker is never cached');
+  n = await check({ fresh: A, freshTag: '"sha-a"', cachedBody: A, cachedTag: '"sha-a"', ct: 'application/json' });
+  assert.deepEqual([n.text, n.cancel, n.put.length], [0, 0, 0], 'not html: out before anything');
 });
 
 // ------------------------------------------------ update progress + watchdog
