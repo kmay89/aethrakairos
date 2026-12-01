@@ -30,7 +30,8 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' SEGUE_BARS, SECTION_CHANGE, sectionChangeClass, LENS_HYST,' +
   ' camelotParse, camelotCompat, tempoFoldRatio, SYNC_MAX_TEMPO, SYNC_VINYL_MAX, keyLockFor, planTransition, glideRates, SEAM_HOME_CENTS_PER_S, seamHomeSecs, seamHomeRate, driftTrim,' +
   ' mixMatchScore, chartSet, nextUp, energyArcBias, stemWindow, vocalClashBias,' +
-  ' equalPowerXfade, xfadeCurve, seamOutHold, seamLeadAvail, seamPhaseTrim, seamPhaseErr, seamTake, seamNudge, seamBuffered, seamStreamReady, seamDeferBar, seamEntry, seamLeadFor, SEAM_LEAD, BEATMIX_LEAD,' +
+  ' equalPowerXfade, xfadeCurve, seamOutHold, seamLeadAvail, seamPhaseErr, seamTake, seamBuffered, seamStreamReady, seamDeferBar, seamEntry, seamLeadFor, SEAM_LEAD, BEATMIX_LEAD,' +
+  ' seamBarBeat, seamBarErr, seamBarMiss, seamBarWrap, SEAM_WAKE_S, SEAM_WAKE_MIN, SEAM_WAKE_TOL, SEAM_SERVO, SEAM_CENT, seamServoLevel, seamServo,' +
   ' SEAM_CUE_S, SEAM_CUE_MIN, SEAM_CUE_TOL, SEAM_CUE_LAT, seamCueTarget, seamCuePoint, seamCueDue, seamCueStep, seamCueHolds, seamCueLearn,' +
   ' SEAM_SCENE, seamSceneCue, pinchDolly, ndcOf,' +
   ' BEATMIX_BASS_DUCK, BEATMIX_BASS_LIFT, SEAM_BASS_HAND_BEATS, SEAM_BASS_GUARD, SEAM_BASS_HYST, seamBassDb, seamBassHand, seamBassShare, seamBassAt, seamBassPlan, seamBassOwner,' +
@@ -720,6 +721,9 @@ function mixerRig(o){
     'clockReset', 'makeMediaClock', 'SEAM_CUE_LAT', 'clamp01', 'seamEntry', 'seamLeadFor', 'seamDeferBar', 'xfadeCurve', 'seamOutHold',
     'xfaderPosFromSeam', 'xfaderHeld', 'seamPhaseTrim', 'seamPhaseErr', 'seamNudge', 'MIX_STYLES', 'MIX_STYLE_ORDER', 'styleExitBase']) env[k] = S[k];
   for (const k of ['BEATMIX_BASS_DUCK', 'seamBassDb', 'seamBassHand', 'seamBassShare', 'seamBassAt', 'seamBassPlan', 'seamBassOwner', 'xfaderGains']) env[k] = S[k];
+  for (const k of ['seamBarErr', 'seamBarMiss', 'seamBarWrap', 'seamBarBeat', 'seamTake', 'equalPowerXfade', 'IOS_SEAM_SEEK', 'IOS_SEAM_SEEKS', 'SEAM_WAKE_S', 'SEAM_WAKE_MIN', 'SEAM_WAKE_TOL', 'SEAM_SERVO', 'SEAM_CENT', 'seamServo', 'xfaderGains']) env[k] = S[k];   // the take, the wake and the servo (P9)
+  env.clamp = (v, a, b) => v < a ? a : (v > b ? b : v); env.ratesHeld = () => !!o.held;   // (o.held: an iPhone's decks in the graph)
+  player.commitMix = function(i, opts){ this.cur = i; this.deferred = !!(opts && opts.deferUi); }; player.flushMixUi = function(){ this.flushes = (this.flushes || 0) + 1; };   // (the commit's UI half: commitMix defers, flushMixUi draws)
   const M = new Function(...Object.keys(env), 'return ' + src + ';')(...Object.values(env));
   let arms = 0;
   Object.assign(M, { arm(){ arms++; }, _uncue(){}, _cueHolds: () => false, _cueStop(){}, _warmB(){}, _clearPreloadListener(){}, _armSampler(){} });
@@ -971,6 +975,150 @@ test('the mix tuner names the pair ahead: a running seam\'s next is the record t
   const p = run('running', 1);
   assert.ok(p.A.title === 'beta' && p.B.title === 'gamma', 'running: beta → gamma, never beta → beta (Save fix keyed the record to itself)');
   assert.match(html, /const plan = \(MIXER\.phase === 'armed' && MIXER\.plan && MIXER\.next !== -1\) \? MIXER\.plan/, 'the tuner reads the plan only while armed');
+});
+test('seamBarErr: unwrapped, in B\'s seconds, folded — a half-time pair reads the same whichever way its tempi are written', () => {
+  const p = { bpmA: 124, bpmB: 126, startA: 100, startB: 8 }, per = S.glideRates(124, 126, 0).rateB, onBar = tA => 8 + (tA - 100) * per;
+  assert.ok(Math.abs(S.seamBarErr(101, onBar(101), p)) < 1e-9, 'on its bar');
+  for (const late of [0.010, 0.30, 0.983]) assert.ok(Math.abs(S.seamBarErr(101, onBar(101) - late, p) - late) < 1e-9, late + ' s late reads ' + late + ' s (seamPhaseErr wraps 0.30 to a B 176 ms AHEAD)');
+  assert.ok(Math.abs(S.seamBarErr(101, onBar(101) + 0.02, p) + 0.02) < 1e-9, 'ahead: negative');
+  assert.ok(S.seamBarMiss(0.30, p) && S.seamBarMiss(-0.30, p) && !S.seamBarMiss(0.2, p) && !S.seamBarMiss(NaN, p), 'a miss is more than half a beat');
+  assert.ok(Math.abs(S.seamBarWrap(0.30, p) - S.seamPhaseErr(101, onBar(101) - 0.30, p)) < 1e-9, 'wrapped, it is the old phase error');
+  // folded: B's tempo written 70 or 140 against A at 140, or A written at 70 — one error, 250 ms
+  for (const [bpmA, bpmB] of [[140, 70], [140, 140], [70, 140], [70, 70]]){
+    const q = { bpmA, bpmB, startA: 50, startB: 10 }, r = S.glideRates(bpmA, bpmB, 0).rateB, tA = 50 + 3.3;
+    assert.ok(Math.abs(S.seamBarErr(tA, 10 + 3.3 * r - 0.25, q) - 0.25) < 1e-9, bpmA + '/' + bpmB + ': 250 ms late');
+    assert.ok(Math.abs(S.seamBarBeat(q) - 60 / 140 * (bpmA === 70 ? 2 : 1)) < 1e-9, 'B\'s beat, in A\'s octave');
+  }
+  assert.ok(Math.abs(S.seamPhaseErr(50 + 60 / 140, 10 + 60 / 140, { bpmA: 140, bpmB: 70, startA: 50, startB: 10 })) > 0.2, '(why: the unfolded phase reads a half-time pair on its bar half a beat out)');
+  assert.equal(S.seamBarErr(NaN, 1, p), null); assert.equal(S.seamBarErr(1, 1, { bpmA: 0, bpmB: 120 }), null);
+});
+/* the rig's B, `late` seconds of its own behind its bar (the plan's grid
+   relation), read twice by the sampler — what a start whole beats late looks like */
+function lateTake(o, late, f){
+  const r = mixerRig(o); r.arm(); r.M.fire(0);
+  const p = r.M.plan, per = S.glideRates(p.bpmA, p.bpmB, 0).rateB;
+  if (f != null) r.AE.ctx.currentTime = r.M.audioT0 + f * r.M.overlap;
+  const at = tA => p.startB + (tA - p.startA) * per - late;
+  r.read = (tA, l = late) => { r.A.a.currentTime = tA; r.B.a.currentTime = p.startB + (tA - p.startA) * per - l; r.M._sample(); };
+  r.want = at(99.96) + late;
+  if (o && o.before) o.before(r, at(99.96));
+  r.read(99.95); r.read(99.96);
+  return r;
+}
+test('the take is bar-true: a record whole beats late is sought (unheard) or rescued (heard) onto its own beat — never latched there', () => {
+  for (const [o, late] of [[{}, 0.30], [{ plan: { bpmA: 123.5, bpmB: 123.5 } }, 0.983]]){
+    const u = lateTake(o, late);
+    assert.ok(!u.M._latched && u.M._aligns === 1 && Math.abs(u.B.a.currentTime - u.want) < 1e-9, late + ' s, unheard: the take seeks it forward onto its bar · at ' + u.B.a.currentTime + ' want ' + u.want);
+    assert.ok(!(u.M._startLat > 0), '…and the learner refuses it (a start whole beats late is not a latency)');
+    const h = lateTake(o, late, 0.2);
+    assert.ok(!h.M._latched && h.M._rescued && h.M._aligns === 0 && Math.abs(h.B.a.currentTime - h.want) < 1e-9, late + ' s, heard: the one rescue, forward');
+  }
+  // on held rates the rescue aims as the take's own seek does: with the learned refill (it aimed at bare bNow + err)
+  const ios = lateTake({ held: true, before: r => { r.M._seekComp = 0.03; } }, 0.30, 0.2);
+  assert.ok(ios.M._rescued && Math.abs(ios.B.a.currentTime - (ios.want + 0.03)) < 1e-9, 'held: the rescue folds in _seekComp');
+});
+test('a bar-true miss with no lever left is latched on the wrapped error — the rescue spent, f past 0.35, or the aim off the end of the file', () => {
+  for (const [how, f, before] of [['the rescue spent', 0.2, r => { r.M._rescued = true; }], ['f past 0.35', 0.4, null],
+    ['the aim past B\'s end, unheard', null, (r, b) => { r.B.a.duration = b + 0.2; }], ['the aim past B\'s end, heard', 0.2, (r, b) => { r.B.a.duration = b + 0.2; }]]){
+    const r = lateTake({ before }, 0.30, f), stood = r.B.a.currentTime;
+    assert.ok(r.M._latched && r.M._pull === 0 && r.M._aligns === 0, how + ': latched (it never latched: the servo leaned B at its cap toward a beat it could not reach)');
+    assert.ok(r.B.a.currentTime === stood, how + ': nothing sought (a seek the file clamps is no align)');
+    r.read(99.97);
+    const beat = S.seamBarBeat(r.M.plan);
+    assert.ok(Math.abs(r.M._errs[0] - (0.30 - beat)) < 1e-9, how + ': the reads are re-windowed, and wrapped: the hold keeps the nearest beat');
+  }
+});
+test('every latch lets go of the pull — run()\'s hold of a take out of seeks too (B played the blend 15 % off and walked home from 0.852)', () => {
+  const r = mixerRig(); r.arm(); r.M.fire(0);
+  r.M._aligns = 3; r.M._pull = 0.08; r.M._errs = [0.002, 0.002, 0.002]; r.M.lastBeatCheck = -10;
+  r.at(0.1);
+  assert.ok(r.M._latched && r.M._pull === 0, 'latched with no pull');
+  assert.ok(Math.abs(r.B.a.playbackRate - 124 / 126) < 1e-9, 'B at the blend\'s rate, at once · ' + r.B.a.playbackRate);
+  // …and the sampler's own latches: on the bar, and once B is heard
+  for (const f of [null, 0.2]){
+    const q = lateTake({ before: q => { q.M._pull = 0.05; } }, f == null ? 0.001 : 0.012, f);
+    assert.ok(q.M._latched && q.M._pull === 0 && Math.abs(q.B.a.playbackRate - 124 / 126) < 1e-9, (f == null ? 'done' : 'heard') + ': latched, no pull');
+  }
+  // a miss is never latched by the hold while the sampler has a lever
+  const m = mixerRig(); m.arm(); m.M.fire(0);
+  m.M._aligns = 3; m.M._errs = [0.3, 0.3, 0.3]; m.M.lastBeatCheck = -10; m.at(0.01);
+  assert.ok(!m.M._latched, 'the hold leaves a miss to the sampler');
+});
+test('the parked deck is woken on its roll point ahead of the seam, and fire() then writes no placement seek', () => {
+  const rig = () => {
+    const r = mixerRig(); r.arm(); r.B._warmed = true;
+    let t = 0.1; r.seeks = 0;                                       // parked by the warm, half a minute ago
+    Object.defineProperty(r.B.a, 'currentTime', { get: () => t, set(v){ t = v; r.seeks++; }, configurable: true });
+    return r;
+  };
+  const r = rig(), exitAt = 99.9, roll = r.M._rollPoint(r.M.plan, exitAt);
+  r.M._wakeB(r.A, exitAt - 2.5, exitAt); assert.equal(r.seeks, 0, 'not 2.5 s out (it would be suspended again)');
+  r.M._wakeB(r.A, exitAt - 1.0, exitAt); assert.ok(r.seeks === 1 && r.B.a.currentTime === roll, 'woken on its roll point a second out');
+  r.M._wakeB(r.A, exitAt - 0.9, exitAt); assert.equal(r.seeks, 1, 'once per exit');
+  r.M._wakeB(r.A, exitAt + 0.8, exitAt + 1); assert.equal(r.seeks, 1, 'not under 0.3 s (the seek would land on fire\'s doorstep)');
+  r.M.fire(0);
+  assert.ok(r.M.phase === 'running' && r.seeks === 1, 'fire finds it there: no placement seek (a flush and a \'waiting\' on a deck about to play)');
+  // the control: a B 10 ms off its point is placed, as ever
+  const c = rig(); c.M._wakeB(c.A, exitAt - 1.0, exitAt); c.B.a.currentTime = roll - 0.010; c.seeks = 0; c.M.fire(0);
+  assert.ok(c.seeks === 1 && Math.abs(c.B.a.currentTime - roll) < 1e-9, 'a B off its point is placed');
+  // never a hand's record, a rolling deck, or a deck the warm has not parked
+  for (const [why, set] of [['a hand\'s record', q => { q.DECKS.slots[1].owner = 'hand'; }], ['rolling', q => { q.B.a.paused = false; }], ['not warmed', q => { q.B._warmed = false; }], ['a cue', q => { q.M._cue = {}; }]]){
+    const q = rig(); set(q); q.M._wakeB(q.A, exitAt - 1.0, exitAt); assert.equal(q.seeks, 0, why + ': not woken');
+  }
+});
+test('the commit\'s UI waits for the latch: fire() commits the record and draws nothing; the latch, a cancel, a hand, the end or 2.5 s draws it', () => {
+  const cm = html.slice(html.indexOf('  commitMix(i, opts){'), html.indexOf('  uncommitMix(){'));
+  assert.match(cm, /if \(opts && opts\.deferUi\) this\._mixUiDue = true;\s*else \{ this\._mixUiDue = false; this\.refreshTitle\(\); this\.renderList\(\); updateMediaSession\(\); \}/, 'commitMix: the list, title and Now Playing (37-57 ms) behind deferUi');
+  assert.match(cm, /flushMixUi\(\)\{\s*if \(!this\._mixUiDue\) return;\s*this\._mixUiDue = false;\s*this\.refreshTitle\(\);\s*this\.renderList\(\);\s*updateMediaSession\(\);/, 'flushMixUi draws it once');
+  assert.match(html, /uncommitMix\(\)\{[\s\S]{0,300}this\._mixUiDue = false;/, 'an un-commit draws its own');
+  const r = mixerRig(); r.arm(); r.M.fire(0);
+  assert.ok(r.player.deferred && !r.player.flushes, 'a beatmix\'s fire defers the UI');
+  assert.match(html, /if \(p\.type === 'beatmix'\) this\._uiT = setTimeout\(\(\) => player\.flushMixUi\(\), 2500\);/, '…with a 2.5 s backstop');
+  r.read = (tA, tB) => { r.A.a.currentTime = tA; r.B.a.currentTime = tB; r.M._sample(); };
+  const per = S.glideRates(124, 126, 0).rateB, on = tA => 0.5 + (tA - 100) * per;
+  r.read(99.95, on(99.95)); r.read(99.96, on(99.96));
+  assert.ok(r.M._latched && r.player.flushes === 1, 'drawn at the latch');
+  for (const end of ['cancel', 'yield', 'finish']){
+    const q = mixerRig(); q.arm(); q.M.fire(0); q.player.flushes = 0;
+    if (end === 'cancel') q.M.cancel('route'); else if (end === 'yield'){ q.AE.ctx.currentTime = q.M.audioT0; q.M.yield(); } else q.M.finish();
+    assert.ok(q.player.flushes >= 1, end + ' draws it');
+  }
+  const fade = mixerRig({ plan: { type: 'fade', seconds: 3 } }); fade.arm(); fade.M.fire(0);
+  assert.ok(!fade.player.deferred, 'a fade draws at once (no take to protect)');
+});
+test('fire() places B phase-true: the lead-in is carried at B\'s rate, so B is on its bar the moment it rolls', () => {
+  for (const [bpmB, lead] of [[126, 1.0], [120, 1.0], [124, 1.0], [126, 0.3]]){
+    const r = mixerRig({ plan: { bpmB, startB: 8, lead } }); r.A.a.currentTime = 100 - lead; r.arm(); r.M.fire(0);
+    const e = S.seamBarErr(r.A.a.currentTime, r.B.a.currentTime, r.M.plan);
+    assert.ok(Math.abs(e) < 1e-9, `124 → ${bpmB}, a ${lead} s lead: on its bar · ${(e * 1000).toFixed(2)} ms (one-for-one was ${(lead * (1 - 124 / bpmB) * 1000).toFixed(1)} ms out)`);
+  }
+  // a late call is still placed from where A actually is (seamEntry's slip), and never before the top of B's file
+  const late = mixerRig({ plan: { startB: 8 } }); late.A.a.currentTime = 100.114; late.arm(); late.M.fire(0);
+  assert.ok(Math.abs(S.seamBarErr(late.A.a.currentTime, late.B.a.currentTime, late.M.plan)) < 1e-9, 'a frame late: still on its bar');
+  const top = mixerRig({ plan: { bpmB: 120, startB: 0.5 } }); top.A.a.currentTime = 99.5; top.arm(); top.M.fire(0);
+  assert.ok(top.B.a.currentTime >= 0, 'never before 0:00');
+});
+test('one writer for B\'s rate: the take\'s pull, its hand-over at the latch and the hold all glide through the servo', () => {
+  const r = mixerRig(); r.arm(); r.M.fire(0);
+  const per = S.glideRates(124, 126, 0).rateB, on = tA => 0.5 + (tA - 100) * per, ctx0 = r.AE.ctx.currentTime;
+  let tA = 99.9, tB = on(tA) - 0.03, heardAt = -1;               // rolled 30 ms late: a pull's worth, unheard
+  const n0 = r.log.length;
+  for (let k = 1; k <= 400; k++){                                // 3.2 s: a read every 8 ms, a frame every 96
+    tA += 0.008; tB += 0.008 * r.B.a.playbackRate;
+    r.clock.ms += 8; r.AE.ctx.currentTime = ctx0 + k * 0.008;
+    if (heardAt < 0 && S.equalPowerXfade(r.M._fNow()).b >= 0.0631) heardAt = r.log.length;
+    r.A.a.currentTime = tA; r.B.a.currentTime = tB; r.M._sample();
+    if (k % 12 === 0) r.M.update(r.clock.ms / 1000, 0.096);
+  }
+  const cents = (a, b) => Math.abs(1200 * Math.log2(b / a)), rates = [];
+  r.log.forEach((e, i) => { if (i >= n0 && e[0] === 'rate' && e[1] === 'B') rates.push([i, e[2]]); });
+  let quiet = 0, heard = 0;
+  for (let k = 1; k < rates.length; k++){ const c = cents(rates[k - 1][1], rates[k][1]); if (rates[k][0] < heardAt) quiet = Math.max(quiet, c); else heard = Math.max(heard, c); }
+  assert.ok(r.M._latched && r.M._pull === 0, 'latched');
+  assert.ok(quiet <= 40 + 1e-6 && quiet > 0, 'the take leans through the limiter: ' + quiet.toFixed(1) + ' cents a write at most, unheard');
+  assert.ok(heard <= S.SEAM_SERVO.low.step + 1e-6, 'heard: ' + heard.toFixed(2) + ' cents a write at most (the hand-over is a deceleration, not a zeroed pull)');
+  const e = S.seamBarErr(tA, tB, r.M.plan);
+  assert.ok(Math.abs(e) < 0.003, 'on its bar: ' + (e * 1000).toFixed(2) + ' ms');
 });
 test('drift trim is proportional, clamped, and signed right', () => {
   assert.ok(S.driftTrim(0.01) > 0, 'behind → speed up');
@@ -5818,7 +5966,7 @@ test('a hand\'s cue is the entry: the planner takes it, the lead-in is what the 
   assert.match(html, /lead: BEATMIX_LEAD, startB: held \? hs\.cue : undefined \}\);/, 'the late re-plan too');
   assert.equal((html.match(/if \(held && plan\.type === 'beatmix'\) plan\.lead = seamLeadAvail\(hd\.a\.buffered, plan\.startB, BEATMIX_LEAD\);/g) || []).length, 2, 'arm and MIX NOW carry the lead');
   assert.match(html, /\(seekOnly && hs\.owner === 'hand' && hs\.cue > 0 \? hs\.cue : 0\);/, '_preload parks a hand\'s record at its cue for a fade');
-  assert.match(html, /: handCue;\s*\} catch \(e\)\{\}/, 'fire() enters a fade at the cue');
+  assert.match(html, /this\._rollPoint\(p, od\.a\.currentTime\) : handCue;[\s\S]{0,400}?nd\.a\.currentTime = rollAt;/, 'fire() enters a fade at the cue');
 });
 test('the platter follows where the finger IS: timestamped samples carry its speed; the head sits on a frame at 1×; a snap ramps from nothing', () => {
   const sr = 48000, N = 128, dtB = N / sr;
@@ -6043,22 +6191,52 @@ test('xfadeCurve: monotonic, norm-scaled, correct endpoints per side', () => {
   assert.ok(S.xfadeCurve(0, 'in', 8)[7] > 0, 'a zero/garbage norm falls back to unity, never silence');
 });
 
-test('seamPhaseTrim: never seeks an audible deck; tempo-only once heard', () => {
-  // big error while the incoming is still inaudible (f≈0) → a hard align is allowed
-  const early = S.seamPhaseTrim(0.05, 0, 0.0);
-  assert.equal(early.seek, true, 'inaudible + large error → one hard align');
-  // the SAME big error once the blend is audible → never a seek, tempo trim only
-  const mid = S.seamPhaseTrim(0.05, 0, 0.35);
-  assert.equal(mid.seek, false, 'audible deck is never seeked');
-  assert.ok(mid.trim !== 0, 'it still corrects — via playbackRate');
-  // inside the deadband → hold the integrator, no thrash
-  const locked = S.seamPhaseTrim(0.001, 0.0007, 0.6);
-  assert.equal(locked.seek, false);
-  assert.equal(locked.trim, 0.0007, 'in lock: integrator only');
-  // the integrator is bounded so a persistent error can't run the tempo away
-  let ti = 0;
-  for (let k = 0; k < 500; k++) ti = S.seamPhaseTrim(0.05, ti, 0.5).trimI;
-  assert.ok(Math.abs(ti) <= 0.002 + 1e-9, 'integrator stays capped at ±0.2%');
+test('seamServo: B\'s offset is a glide — slewed per second whatever the step, capped per write and by B\'s level', () => {
+  const V = S.SEAM_SERVO, cents = (a, b) => Math.abs(1200 * Math.log2((1 + b) / (1 + a)));
+  assert.ok(S.seamServoLevel(0.03) === V.quiet && S.seamServoLevel(0.1) === V.low && S.seamServoLevel(0.5) === V.heard && S.seamServoLevel(NaN) === V.quiet, '−24 dB and −18 dB');
+  assert.ok(V.low.cap === 0.015 && V.heard.cap === 0.010 && V.quiet.cap === 0.15, 'caps: 1.5 % under −18 dB, 1 % above, the take\'s 15 % unheard');
+  // a 40 ms knock held for 40 steps of 8 ms, 100 ms, 250 ms and a 1 s stall: no write moves B more than the
+  // level's slew over the (clamped) step, nor more than its per-write cap (the old trim stepped 15-42 cents)
+  for (const [g, L] of [[0.03, V.quiet], [0.1, V.low], [0.5, V.heard]]) for (const dt of [0.008, 0.1, 0.25, 1.0]){
+    let st = {};
+    for (let k = 0; k < 40; k++){
+      const n = S.seamServo(st, 0.04, dt, g), c = cents(st.off || 0, n.off);
+      assert.ok(c <= Math.min(L.slew * Math.min(dt, V.dtMax), L.step) * 1.002 + 1e-9, `gain ${g}, step ${dt} s: ${c.toFixed(2)} cents in one write`);
+      assert.ok(Math.abs(n.off) <= L.cap + 1e-12, 'within the level\'s cap');
+      st = n;
+    }
+    if (g !== 0.03) assert.ok(st.off > 0, 'B behind → faster');
+  }
+  // the deadband: a lock at rest inside 2.5 ms is left alone; a lean under way runs on to 1 ms
+  assert.equal(S.seamServo({ off: 0, i: 0 }, 0.002, 0.1, 0.5).off, 0, '2 ms at rest: nothing');
+  const on = S.seamServo({ off: 0.001, i: 0, lean: true }, 0.0015, 0.1, 0.5);
+  assert.ok(on.lean, 'a lean under way at 1.5 ms runs on');
+  assert.ok(!S.seamServo({ off: 0.001, i: 0, lean: true }, 0.0008, 0.1, 0.5).lean, '…and is let go of under 1 ms');
+  // the law: never leaning further than the next louder level can land, with a 0.25 s reserve for a stall
+  const law = (e, slew) => { const s = slew * S.SEAM_CENT; return s * (Math.sqrt(V.reserve * V.reserve + 2 * e / s) - V.reserve); };
+  let st = { off: 0 }; for (let k = 0; k < 200; k++) st = S.seamServo(st, 0.003, 0.01, 0.1, { frozen: true });   // (the proportional lean alone)
+  assert.ok(st.off <= law(0.003, V.heard.slew) + 1e-12 && st.off > 0, 'a 3 ms error at −20 dB leans ' + (st.off * 100).toFixed(3) + ' %, what 22 cents/s lands');
+  // the take: its pull, as far as the law lets it (a 15 % pull carried a 6.3 % lean into the latch through a 270 ms gap)
+  let tk = { off: 0 }; for (let k = 0; k < 200; k++) tk = S.seamServo(tk, 0.03, 0.008, 0.01, { pull: 0.15 });
+  assert.ok(Math.abs(tk.off - law(0.03, V.low.slew)) < 1e-6, 'the take leans ' + (tk.off * 100).toFixed(2) + ' % for 30 ms, not 15 %');
+  assert.equal(S.seamServo({ off: 0.02 }, NaN, 0.008, 0.01, { pull: 0.15 }).off < 0.02, true, 'no read (a seek re-windowed them): the lean comes off');
+  // a lean beyond the level's cap (B got louder mid-lean) comes off at the quieter level's pace
+  const over = S.seamServo({ off: 0.013 }, 0.01, 0.1, 0.5);
+  assert.ok(Math.abs(cents(0.013, over.off) / Math.min(V.low.slew * 0.1, V.low.step) - 1) < 0.06 && over.off > V.heard.cap, 'over the cap: unwound at 28 cents/s toward it');
+  const skip = S.seamServo({ off: 0.05 }, 0.01, 0.1, 0.5);
+  assert.ok(Math.abs(cents(0.05, skip.off) / V.quiet.step - 1) < 0.06, '…a take\'s lean beyond the −24..−18 dB cap (a level skipped: a stall, a hand) at the take\'s own pace');
+  // starved: steps a second apart — the law plans with what one capped write per gap can land, and a reserve as long as the gap
+  let fed = {}, starved = {};
+  for (let k = 0; k < 100; k++){ fed = S.seamServo(fed, 0.01, 0.1, 0.5, { frozen: true }); starved = S.seamServo(starved, 0.01, 0.1, 0.5, { frozen: true, every: 1 }); }
+  const s5 = V.heard.step * S.SEAM_CENT, landable = s5 * (Math.sqrt(1 + 2 * 0.01 / s5) - 1);
+  assert.ok(fed.off === V.heard.cap && Math.abs(starved.off - landable) < 1e-9, 'a second a step: ' + (starved.off * 100).toFixed(3) + ' % (what 5 cents a second lands, a second in reserve), not ' + (fed.off * 100).toFixed(2) + ' %');
+  // the integrator: learns only near the lock, frozen in the take, on held rates and inside the deadband
+  assert.ok(S.seamServo({ off: 0, i: 0, lean: true }, 0.003, 0.1, 0.5).i > 0, 'learns at 3 ms');
+  assert.equal(S.seamServo({ off: 0, i: 0, lean: true }, 0.02, 0.1, 0.5).i, 0, 'not from a 20 ms knock (it overshot each knock by ~2.5 ms)');
+  assert.equal(S.seamServo({ off: 0, i: 0, lean: true }, 0.003, 0.1, 0.5, { frozen: true }).i, 0, 'held rates: frozen');
+  assert.equal(S.seamServo({ off: 0, i: 0 }, 0.003, 0.1, 0.01, { pull: 0.01 }).i, 0, 'the take: frozen');
+  assert.equal(S.seamServo({ off: 0.0005, i: 0.0005 }, 0.002, 0.1, 0.5).i, 0.0005, 'inside the deadband: held');
+  assert.equal(S.seamServo({ off: 0.0004, i: 0.0004 }, NaN, 0.1, 0.5).off, 0.0004, 'no read: the learned trim alone');
 });
 
 test('seamPhaseErr: one pair of reads → the wrapped beat-phase error, B-behind positive', () => {
@@ -6088,14 +6266,42 @@ test('seamTake: seek far misses, pull near ones, latch when done or once B can b
   assert.equal(S.seamTake(NaN, 0, 0).act, 'latch');
 });
 
-test('seamNudge: nothing for a held lock, a bounded push for a knocked one', () => {
-  assert.equal(S.seamNudge(0.004, 124), 0, 'a few ms is the fine servo\'s');
-  const spb = 60 / 124;
-  assert.ok(Math.abs(S.seamNudge(0.02, 124) - 0.02 / (2 * spb)) < 1e-12, 'half the error per beat');
-  assert.ok(S.seamNudge(-0.02, 124) < 0, 'B ahead → slower');
-  assert.equal(S.seamNudge(0.2, 124), 0.03, 'capped at 3 % — a push, not a pitch bend');
-  assert.equal(S.seamNudge(-0.2, 124), -0.03);
-  assert.equal(S.seamNudge(0.02, 0), 0, 'no tempo, no nudge');
+/* the servo in closed loop: B's error integrates its offset every millisecond;
+   reads every readEvery (the median of the last 100 ms, less what the offset
+   has done since — as _servoStep reads them), the servo stepped ~10 Hz or as
+   slowly as the reads come */
+function servoSim({ knock = 0.02, readEvery = 0.008, gainB = 0.1, secs = 8, tempo = 0 }){
+  const med = a => { const q = [...a].sort((x, y) => x - y), m = q.length >> 1; return q.length % 2 ? q[m] : (q[m - 1] + q[m]) / 2; };
+  let err = knock, st = {}, reads = [], last = 0, nextRead = 0, nextStep = 0, clear = null, over = 0, swing = 0, worst = 0;
+  const offs = [];
+  for (let k = 0; k <= secs * 1000; k++){
+    const t = k / 1000;
+    err += (tempo - (st.off || 0)) * 0.001;
+    if (t >= nextRead){ reads.push([t, err]); nextRead = t + readEvery; }
+    if (t >= nextStep){
+      const t1 = reads[reads.length - 1][0], e = med(reads.filter(r => r[0] >= t1 - 0.1).map(r => r[1])) - (st.off || 0) * (t - t1);
+      st = S.seamServo(st, e, t - last, gainB); last = t; nextStep = t + Math.max(0.1, readEvery); offs.push([t, st.off]);
+    }
+    if (Math.abs(err) > 0.003) clear = null; else if (clear == null) clear = t;
+    if (knock && Math.sign(err) !== Math.sign(knock)) over = Math.max(over, Math.abs(err));
+    if (t > 1) worst = Math.max(worst, Math.abs(err));
+  }
+  for (let x = 0; x < offs.length; x++) for (let y = x + 1; y < offs.length && offs[y][0] - offs[x][0] <= 0.1 + 1e-9; y++)
+    swing = Math.max(swing, Math.abs(1200 * Math.log2((1 + offs[y][1]) / (1 + offs[x][1]))));
+  return { beats: clear == null ? Infinity : clear / (60 / 126), over, swing, worst, i: st.i };
+}
+test('the servo clears a knock as a glide: 20 ms under −18 dB and at full level, reads every 8, 50 and 300 ms', () => {
+  for (const [gainB, within] of [[0.1, 4.5], [0.5, 5.5]]) for (const readEvery of [0.008, 0.05, 0.3]){
+    const r = servoSim({ readEvery, gainB }), at = `gain ${gainB}, reads every ${readEvery * 1000} ms`;
+    assert.ok(r.beats <= within, `${at}: under 3 ms after ${r.beats.toFixed(2)} beats`);
+    assert.ok(r.over < 0.0015, `${at}: overshoot ${(r.over * 1000).toFixed(2)} ms`);
+    assert.ok(r.swing <= 3, `${at}: ${r.swing.toFixed(2)} cents in any 100 ms (the old trim stepped 15-42)`);
+  }
+  // a grid a little off tempo is held inside 3 ms, and learned by the integrator
+  for (const tempo of [0.0008, 0.003]){
+    const r = servoSim({ knock: 0, tempo, gainB: 0.5, secs: 20 });
+    assert.ok(r.worst < 0.003 && Math.abs(r.i - tempo) < tempo * 0.25, `${tempo * 100} % off: worst ${(r.worst * 1000).toFixed(2)} ms, learned ${(r.i * 100).toFixed(3)} %`);
+  }
 });
 
 // ---- ready means ready: no seam starts on a stream that can't carry it ----
@@ -13425,7 +13631,7 @@ test('the decks in the player: slots by identity, the restore onto the idle deck
   const mixer = html.slice(html.indexOf('const MIXER = {'), html.indexOf('/* hidden tabs get no rAF'));
   assert.ok(mixer.includes("this._pA = (typeof DECKS !== 'undefined') ? DECKS.pitch(AE.active) : 1;"), 'R13: the on-air pitch is read at fire');
   assert.ok(mixer.includes('od.a.playbackRate = this._lastRateA = deckRate(g.rateA * k * SPEED.rate);') && mixer.includes('nd.a.playbackRate = this._lastRateB = deckRate(g.rateB * k * SPEED.rate);'), 'R13: fire carries it');
-  assert.ok(mixer.includes('k = seamPitchCarry(this._pA, 0);') && mixer.includes('const rA = deckRate(g.rateA * k * SPEED.rate), rB = deckRate(g.rateB * (1 + this.trim + (this._pull || 0)) * k * SPEED.rate);'), 'R13: the blend holds the on-air pitch (the incoming comes home in finish, through _homeStart)');
+  assert.ok(mixer.includes('k = seamPitchCarry(this._pA, 0);') && mixer.includes('const rA = deckRate(g.rateA * k * SPEED.rate), rB = deckRate(g.rateB * (1 + this.trim) * k * SPEED.rate);'), 'R13: the blend holds the on-air pitch (the incoming comes home in finish, through _homeStart)');
   assert.equal((mixer.match(/this\._lastRateA = this\._lastRateB = 1; this\._pA = 1;/g) || []).length, 2, 'R13: finish and cancel let it go');
   assert.ok(mixer.includes('const fresh = ws.rec !== had;') && mixer.includes('if (fresh){ const mB = mixOf(B); ws.cue = (mB && mB.in && mB.in.start) || 0; }'), 'R29: the auto-DJ\'s record gets its own cue');
   assert.ok(mixer.includes('if (fresh && nd.a.paused){\n      { const r = deckRate(SPEED.rate); try { if (nd.a.playbackRate !== r) nd.a.playbackRate = r; } catch (e){} }\n      setPitchLock(nd.a, SPEED.keyLock);'),
@@ -14235,7 +14441,7 @@ test('the cued deck in the player: parked by the warm, rolled silent, skipped by
   const fire = mixer.slice(mixer.indexOf('  fire(now){'), mixer.indexOf('  setVolumes(f){'));
   assert.ok(fire.includes('let cue = this._cueHolds(p, od, nd) ? this._cue : null;'), 'fire asks the cue first');
   assert.ok(fire.includes("if (this._cue && !cue) this._uncue('missed at fire', { park: false });"), 'a cue that does not hold falls back to the placement path');
-  assert.ok(fire.includes('if (!cue) try {\n      nd.a.currentTime = p.type === \'beatmix\''), 'no placement seek for a cue');
+  assert.ok(fire.includes("if (!cue && !(p.type === 'beatmix' && Math.abs(nd.a.currentTime - rollAt) < SEAM_WAKE_TOL)) try {\n      nd.a.currentTime = rollAt;"), 'no placement seek for a cue (nor for a B the wake has parked on its roll point)');
   assert.ok(fire.includes('if (!cue) nd.a.play().catch('), 'no play() for a cue');
   assert.ok(fire.includes('this._firstErr = !cue;'), 'a cue\'s first error is no start latency');
   assert.ok(fire.includes("if (cue){ this._uncue('deferred'); cue = null; }") && fire.includes('this._cueDone = false;'), 'a deferred seam re-cues');
@@ -14356,7 +14562,7 @@ test('the mixer on held rates: the take seeks with the learned refill, and a pul
   const smp = html.slice(html.indexOf('  _sample(){'), html.indexOf('  // where the seam is, for the sampler'));
   assert.ok(smp.includes('const held = ratesHeld();'), 'the sampler asks the one decider');
   assert.ok(smp.includes('{ tau, seekAbove: IOS_SEAM_SEEK, done: IOS_SEAM_SEEK, maxSeeks: IOS_SEAM_SEEKS }'), 'held: the seek take');
-  assert.ok(smp.includes("} else if (take.act === 'pull' && !held){"), 'held: an inert pull is a latch');
+  assert.ok(smp.includes("if (take.act !== 'latch' && !held){"), 'held: an inert pull is a latch');
   assert.ok(smp.includes('bNow + errSec + (held ? (this._seekComp || 0) : 0)'), 'held: the refill folded into the aim');
 });
 test('a refused seam start holds the auto-DJ off that record: no re-arm, no commit/uncommit churn until a new record is on air', () => {

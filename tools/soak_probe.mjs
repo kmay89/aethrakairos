@@ -21,6 +21,13 @@
  *                playhead against the audio clock (a freeze is the clock
  *                standing still while we believe we're playing), and every
  *                watchdog heal (a reseek or a reload is an audible event).
+ *   the seams    each beatmix's incoming record, against the record on air
+ *                on the plan's own grid: when it began to roll against the
+ *                moment its fader opened (on the audio clock, back-computed
+ *                from where it was placed — a timer starved by the renderer
+ *                would time the timer), and its BAR-TRUE error (A's beats
+ *                since the bar line minus B's since its entry, unwrapped: a B
+ *                latched a beat off reads a beat) at the latch and at the end
  *   the hands    a scratch on the record on air, two FX units, and the
  *                crossfader grabbed mid-seam, held, and pushed across to
  *                commit — each one marked, so what a hand legitimately
@@ -142,7 +149,31 @@ await page.evaluate(quiet => {
  * worklet hears can be laid against the events and the hands that explain it. */
 await page.evaluate(() => {
   const S = window.__soak = { ev: [], sil: [], frz: [], jumps: [], heals: [], loads: [], hands: [],
-    lt: [], ticks: 0, armed: false, heard: false, minRms: 1 };
+    lt: [], ticks: 0, armed: false, heard: false, minRms: 1, seams: [] };
+  /* THE SEAMS. fire() is wrapped to note where B was placed; the 50 ms
+     sampler below finds it moving and works back, on the audio clock, to when
+     it began (its media seconds since the placement over its rate), and reads
+     the bar-true error once the take has latched and while the seam lasts. */
+  const fold = r => { while (r < 0.7071) r *= 2; while (r >= 1.4142) r /= 2; return r; };
+  const fire = MIXER.fire.bind(MIXER);
+  MIXER.fire = function (now){
+    fire(now);
+    const p = this.plan, nd = AE.decks && AE.decks[AE.active];
+    if (this.phase !== 'running' || !p || p.type !== 'beatmix' || !nd) return;
+    S.seams.push({ t0: this.audioT0, b0: nd.a.currentTime, nd, od: this.outDeck, rolledAt: null, latch: null, end: null, by: 'auto',
+      p: { startA: p.startA, startB: p.startB, spbA: 60 / p.bpmA, spbB: 60 * fold(p.bpmA / p.bpmB) / p.bpmA } });
+  };
+  S.seamTick = () => {
+    const z = S.seams[S.seams.length - 1];
+    if (!z || z.done || MIXER.outDeck !== z.od) return;
+    if (MIXER.phase !== 'running' && MIXER.phase !== 'manual'){ z.done = true; return; }
+    const tB = z.nd.a.currentTime, tA = z.od.a.currentTime;
+    if (z.rolledAt == null && !z.nd.a.paused && tB !== z.b0) z.rolledAt = AE.ctx.currentTime - (tB - z.b0) / (z.nd.a.playbackRate || 1);
+    const ms = ((tA - z.p.startA) / z.p.spbA - (tB - z.p.startB) / z.p.spbB) * z.p.spbB * 1000;
+    if (MIXER._latched && z.latch == null) z.latch = ms;
+    if (MIXER._latched) z.end = ms;
+    if (MIXER.phase === 'manual') z.by = 'hand';
+  };
   const now = () => (AE.ctx ? AE.ctx.currentTime : 0);
   S.mark = (what, on) => {
     if (on) S.hands.push({ what, from: now(), to: Infinity });
@@ -227,6 +258,7 @@ await page.evaluate(() => {
    * explains it, the on-air clock must advance at its rate. */
   let last = null;
   setInterval(() => {
+    S.seamTick();
     const t = now();
     if (MIXER.phase === 'running' || MIXER.phase === 'manual') S.seamSeen = t;
     const d = AE.decks && AE.decks[AE.active];
@@ -360,7 +392,9 @@ const S = await page.evaluate(() => {
     lt: s.lt, ticks: s.ticks, heard: s.heard, tapErr: s.tapErr || null, minRms: s.minRms,
     mixes: window.__mixCompleted || 0, cur: player.tracks[player.cur] && player.tracks[player.cur].title,
     // seams that fired on a pre-rolled cue (MIXER._cueRoll) — none where the entries have no runway
-    cued: window.__mixCued || 0, uncued: window.__mixUncued || null };
+    cued: window.__mixCued || 0, uncued: window.__mixUncued || null,
+    seams: s.seams.map(z => ({ lead: z.rolledAt == null ? null : +((z.t0 - z.rolledAt) * 1000).toFixed(0), latch: z.latch, end: z.end, by: z.by })),
+    woken: window.__mixWoken || 0 };
 });
 await page.evaluate(() => { player.pause && player.pause(); });
 await browser.close();
@@ -397,6 +431,7 @@ if (S.jumps.length) console.log('jumps: ' + S.jumps.map(j => `${j.t.toFixed(2)}s
 if (S.ev.length) console.log('media events: ' + S.ev.map(e => `${e.t.toFixed(1)}s ${'AB'[e.deck]}${e.onAir ? '*' : ''} ${e.type}@${e.ct}`).join(' · '));
 if (S.loads.length) console.log('loads: ' + S.loads.map(l => `${l.t.toFixed(1)}s ${'AB'[l.deck]}${l.onAir ? '*' : ''} @${l.at} ← ${l.by}`).join('\n       '));
 if (S.heals.length) console.log('system lines: ' + S.heals.map(h => `${h.t.toFixed(1)}s ${h.msg}`).join(' · '));
+console.log('beatmix seams: ' + (S.seams.map((z, i) => `#${i + 1} (${z.by}) B rolled ${z.lead == null ? '?' : z.lead + ' ms'} before its fader · bar-true ${z.latch == null ? '-' : z.latch.toFixed(1)} ms at the latch, ${z.end == null ? '-' : z.end.toFixed(1)} ms at the end`).join(' · ') || 'none') + ` · ${S.woken} parked deck(s) woken`);
 console.log(`long tasks ≥200 ms: ${S.lt.length}${S.lt.length ? ' (max ' + Math.max(...S.lt) + ' ms, median ' + S.lt.sort((a, b) => a - b)[S.lt.length >> 1] + ' ms)' : ''}`);
 console.log('');
 
@@ -416,6 +451,9 @@ R('the record on air never starves (no waiting/stalled/emptied mid-play)', onAir
   onAirBad.slice(0, 6).map(e => `${e.type}@${e.ct}`).join(' · '));
 R('no reload blink on the record on air', blinks.length === 0 && healsOnAir.length === 0,
   [...blinks.map(e => 'loadstart@' + e.ct), ...healsOnAir.map(l => 'heal@' + l.at)].join(' · '));
+const offBar = S.seams.filter(z => z.lead == null || z.lead <= 0 || z.latch == null || Math.abs(z.latch) > 5 || Math.abs(z.end) > 5);
+R('every beatmix seam rolls B before its fader and lands on its bar (under 5 ms at the latch and at the end)', S.seams.length > 0 && offBar.length === 0,
+  S.seams.map(z => `${z.by}: rolled ${z.lead} ms ahead, ${z.latch == null ? '-' : z.latch.toFixed(1)} / ${z.end == null ? '-' : z.end.toFixed(1)} ms`).join(' · '));
 const over = Object.entries(byUrl).filter(([, v]) => v.bytes > v.size * 1.3);
 R('every record crosses the link once', over.length === 0, over.map(([k, v]) => `${k} ${(v.bytes / v.size).toFixed(2)}×`).join(' · '));
 console.log(`\n${pass} passed, ${fail} failed`);

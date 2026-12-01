@@ -13405,11 +13405,24 @@ const player = {
     this._trackStarted();                  // the first-run lessons watch track changes
     HIST.start(track);
     this._decksChanged([track, leaving]);
+    /* THE UI HALF WAITS FOR THE LATCH (opts.deferUi: a beatmix's fire). The
+       list, the title and the Now Playing card cost 37-57 ms of main thread,
+       and at fire() that is the very window in which the take measures B and
+       seeks or pulls it onto its bar — a long task there is a start latched
+       off its beat. Everything above is the commit; flushMixUi draws it: at
+       the latch, a cancel, a hand's take, the seam's end, or 2.5 s on, whatever
+       happens (MIXER). */
+    updatePlayIcon();
+    if (opts && opts.deferUi) this._mixUiDue = true;
+    else { this._mixUiDue = false; this.refreshTitle(); this.renderList(); updateMediaSession(); }
+    PERSIST.poke();
+  },
+  flushMixUi(){
+    if (!this._mixUiDue) return;
+    this._mixUiDue = false;
     this.refreshTitle();
     this.renderList();
-    updatePlayIcon();
     updateMediaSession();
-    PERSIST.poke();
   },
   /* THE INVERSE OF commitMix: a hand pulled a yielded seam back to the
      record it was leaving. That record is current again (it never stopped),
@@ -13421,6 +13434,7 @@ const player = {
     const i = this.cur;
     const back = this.history.length ? this.history.pop() : -1;
     if (back < 0 || !this.tracks[back]) return false;
+    this._mixUiDue = false;                  // (a commit's deferred UI: drawn below, for the record back on air)
     HIST.leave(this.tracks[i], 'skip');
     this.cur = back;
     this._committedNext = this.tracks[i] ? i : null;
@@ -22549,14 +22563,6 @@ function xfadeCurve(norm, side, n){
   return out;
 }
 
-// Phase correction that NEVER seeks an audible deck. Given the beat-phase error
-// (seconds), the running integrator, and the seam position f, decide how to
-// pull the incoming deck back into lock. A hard element seek is permitted ONLY
-// while the incoming is still inaudible (its equal-power gain below audibleAt,
-// ~ -24 dB by default); once it can be heard, correction is tempo-only — a
-// proportional trim plus a bounded integrator that learns residual tempo error.
-// Returns { seek, trim, trimI }. driftTrim (the proportional term) lives in the
-// solver block.
 // The beat-phase error of a running beatmix, in seconds, from ONE pair of
 // playhead reads: where A sits in its beat minus where B sits in its own,
 // wrapped to the nearest beat and scaled to B's beat length. Positive means B
@@ -22572,22 +22578,39 @@ function seamPhaseErr(tA, tB, plan){
   if (err < -0.5) err += 1;
   return err * spbB;
 }
-function seamPhaseTrim(errSec, trimI, f, opts){
-  const o = opts || {};
-  const audibleAt = o.audibleAt == null ? 0.06 : o.audibleAt;
-  const dead = o.deadband == null ? 0.003 : o.deadband;
-  // a hard align is a seek, and a seek is only ever taken while B cannot be
-  // heard — so there is no reason to tolerate more than a few milliseconds of
-  // error going INTO the blend: whatever is left here is what the trim then has
-  // to walk out, audibly, across the whole seam
-  const hard = o.hardErr == null ? 0.006 : o.hardErr;
-  const cap = o.cap == null ? 0.002 : o.cap;
-  const inaudible = equalPowerXfade(f).b < audibleAt;
-  const e = Math.abs(errSec);
-  if (e > hard && inaudible) return { seek: true, trim: 0, trimI: 0 };
-  if (e < dead) return { seek: false, trim: trimI, trimI: trimI };
-  const ni = Math.max(-cap, Math.min(cap, trimI + errSec * 0.08));
-  return { seek: false, trim: driftTrim(errSec) + ni, trimI: ni };
+/* THE BAR-TRUE ERROR. seamPhaseErr wraps to the nearest beat, so an incoming
+   record that rolled a beat or two late — a long task straight after fire(),
+   B's play() answered 600 ms on — read as in phase and was latched there: a
+   whole beat off the downbeat (the kick on the snare, the phrase a beat
+   early) for the rest of the blend, measured at 1.0-2.0 beats. Until the take
+   has latched the seam knows which beat B must be on — the plan put it
+   there — so the error is read UNWRAPPED: A's beats since its bar line minus
+   B's since its entry. B's beat is FOLDED through glideRates (B's tempo in
+   A's octave), so a half- or double-time pair reads the same whichever way
+   its tempi are written; seamPhaseErr reads a 140/70 pair half a beat further
+   out every beat. In B's seconds (what a seek or a pull moves), positive = B
+   behind; null when a read or the grid is unusable.
+     seamBarBeat  B's folded beat, in its own seconds
+     seamBarMiss  more than half of it out: B is on the wrong beat
+     seamBarWrap  the same error wrapped to the nearest folded beat (the hold's) */
+function seamBarBeat(plan){
+  const p = plan || {};
+  if (!(p.bpmA > 0) || !(p.bpmB > 0)) return NaN;
+  return 60 * glideRates(p.bpmA, p.bpmB, 0).rateB / p.bpmA;
+}
+function seamBarErr(tA, tB, plan){
+  const p = plan || {}, spb = seamBarBeat(p);
+  if (!isFinite(tA) || !isFinite(tB) || !(spb > 0)) return null;
+  return ((tA - (p.startA || 0)) / (60 / p.bpmA) - (tB - (p.startB || 0)) / spb) * spb;
+}
+function seamBarMiss(errSec, plan){
+  const spb = seamBarBeat(plan);
+  return isFinite(errSec) && spb > 0 && Math.abs(errSec) > spb / 2;
+}
+function seamBarWrap(errSec, plan){
+  const spb = seamBarBeat(plan);
+  if (!isFinite(errSec) || !(spb > 0)) return errSec;
+  return errSec - Math.round(errSec / spb) * spb;
 }
 
 // TAKING THE LOCK, decided. While B is still inaudible the error can be
@@ -22597,7 +22620,7 @@ function seamPhaseTrim(errSec, trimI, f, opts){
 // leaned on hard enough to close the gap in about a tenth of a second, which
 // is inaudible at the gain B has there and — unlike a seek — never stalls the
 // deck. Within a couple of milliseconds, or once B can be heard, it latches and
-// the tempo servo (seamPhaseTrim) holds it from there.
+// the tempo servo (seamServo) holds it from there.
 // Returns { act: 'seek' | 'pull' | 'latch', pull } — pull is the fractional
 // rate offset to lean B by (positive = faster).
 function seamTake(errSec, f, aligns, opts){
@@ -22616,19 +22639,93 @@ function seamTake(errSec, f, aligns, opts){
   return { act: 'pull', pull };
 }
 
-// THE NUDGE — what a DJ's hand does to a platter that has slipped. Below a
-// few milliseconds it is nothing (the fine servo owns that); above, B's tempo
-// is leaned on by enough to take out half the error per beat, capped at 3 % so
-// it reads as a push, not a pitch bend. Half per beat because the servo only
-// looks once a beat: a correction sized to finish in one check would overshoot
-// whenever the check came late.
-function seamNudge(errSec, bpmB, opts){
-  const o = opts || {};
-  const from = o.from == null ? 0.008 : o.from;
-  const cap = o.cap == null ? 0.03 : o.cap;
-  if (!isFinite(errSec) || Math.abs(errSec) <= from || !(bpmB > 0)) return 0;
-  const spb = 60 / bpmB;
-  return Math.max(-cap, Math.min(cap, errSec / (2 * spb)));
+/* THE SERVO — how a running blend holds B on A's grid once the take has
+   latched, and how the take's own pull is handed to it. It replaces a
+   once-a-beat stepped trim plus a nudge (seamPhaseTrim, seamNudge) that moved
+   B's pitch in steps of 15-42 cents while B could be heard. Here B's rate
+   offset is a GLIDE: a PI on the filtered error, whose output is slew-limited
+   in cents per SECOND (scaled by the step's own time, so a slow frame is not a
+   bigger step) with a per-write cap on top (a per-write limit alone collapses
+   under main-thread load, where a write is a whole second's worth).
+     levels   by B's gain: under −24 dB (the take's ground) the offset may
+              reach 15 % at 600 cents/s; between −24 and −18 dB 1.5 % at
+              28 cents/s; above −18 dB 1 % at 22 cents/s. The caps are the
+              flam-against-wobble trade, chosen: a 0.5 % cap took 5-7 beats
+              to clear a knock; the slews are what a listener cannot hear as
+              a bend (45 cents/s swung 3.07 cents in 100 ms).
+     the law  a lean is never more than the NEXT louder level can still
+              land — decelerating at its slew from where the error is now,
+              with a 0.25 s reserve for a stall in which nothing steers — so
+              the take's pull is handed over by a planned deceleration
+              (start slowing when err ≈ r²/2·slew), never zeroed, and a lean
+              beyond a level's cap (B got louder mid-lean) comes off at the
+              quieter level's pace.
+     dead     2.5 ms: a lock inside it is left alone (the integrator's trim
+              alone); a lean under way is let go of along the law down to
+              1 ms. Compatible with _applyRates' 0.0002 write threshold.
+     windup   the integrator (the residual tempo a grid is off by) learns
+              only near the lock — under 4 ms: a knock's error is not a tempo,
+              and learning it overshot each knock by ~2.5 ms — and is frozen
+              inside the deadband, at the cap, during the take (opts.pull)
+              and on held rates (opts.frozen).
+     starved  opts.every, the longest recent gap between steps: past 0.1 s
+              the law plans with the pace the writes can deliver (a per-write
+              cap once a gap) and a reserve as long as the gap — at a second
+              a frame a lean planned at 22 cents/s took four times as long to
+              land, and B ran 15 ms past its bar on the way.
+   state { off, i, lean } → the same, next. err in B's seconds, positive = B
+   behind (NaN: no read to steer by — the integrator's trim alone); dt the
+   step's time (clamped to 0.25 s); gainB B's linear gain; opts.pull the
+   take's pull (B unheard), opts.frozen, opts.every. */
+const SEAM_SERVO = {
+  quiet: { cap: 0.15, slew: 600, step: 40 },
+  low: { cap: 0.015, slew: 28, step: 8 },
+  heard: { cap: 0.010, slew: 22, step: 5 },
+  kp: 2.0, ki: 0.2, learn: 0.004, dead: 0.0025, hold: 0.001, reserve: 0.25, dtMax: 0.25,
+};
+const SEAM_CENT = Math.LN2 / 1200;                  // one cent, as a fractional rate (near 1×)
+function seamServoLevel(gainB){
+  const S = SEAM_SERVO;
+  return !(gainB >= 0.0631) ? S.quiet : gainB < 0.1259 ? S.low : S.heard;   // −24 dB, −18 dB
+}
+function seamServo(state, err, dt, gainB, opts){
+  const S = SEAM_SERVO, st = state || {}, o = opts || {};
+  const L = seamServoLevel(gainB), N = L === S.quiet ? S.low : S.heard;
+  const h = Math.max(0, Math.min(S.dtMax, isFinite(dt) ? dt : 0));
+  const off0 = isFinite(st.off) ? st.off : 0;
+  let i = isFinite(st.i) ? st.i : 0, lean = !!st.lean, target;
+  // the pace the steps can actually deliver: under a starved main thread a write comes once per `every`
+  // seconds and moves at most N.step, and a stall is as long as the gaps are — so the reserve grows with them
+  const every = isFinite(o.every) && o.every > 0 ? o.every : 0, R = Math.max(S.reserve, every);
+  const sN = Math.min(N.slew, N.step / Math.max(0.1, every)) * SEAM_CENT;
+  const law = e => sN * (Math.sqrt(R * R + 2 * e / sN) - R);
+  if (o.pull != null && isFinite(o.pull)){
+    // the take: its pull, as far as the law lets it lean
+    target = Math.sign(o.pull) * Math.min(Math.abs(o.pull), isFinite(err) ? law(Math.abs(err)) : 0, L.cap);
+    lean = false;
+  } else if (!isFinite(err)) target = i;
+  else {
+    const e = Math.abs(err);
+    lean = e > (lean ? S.hold : S.dead);
+    if (!lean) target = i;
+    else {
+      const p = Math.sign(err) * Math.min(S.kp * e, law(e));
+      if (!o.frozen && e < S.learn && Math.abs(i + p) < L.cap) i = Math.max(-L.cap, Math.min(L.cap, i + S.ki * err * h));
+      target = Math.max(-L.cap, Math.min(L.cap, i + p));
+    }
+  }
+  i = Math.max(-L.cap, Math.min(L.cap, i));
+  let off = off0;
+  if (Math.abs(off) > L.cap){
+    // a lean beyond this level's cap comes off toward it at the quieter level's pace — beyond the
+    // −24..−18 dB cap (a take's lean that met a level it skipped: a stall, a hand) at the take's own
+    const Q = Math.abs(off) > S.low.cap ? S.quiet : S.low, q = Math.min(Q.slew * SEAM_CENT * h, Q.step * SEAM_CENT);
+    off = Math.sign(off) * Math.max(L.cap, Math.abs(off) - q);
+  } else {
+    const step = Math.min(L.slew * SEAM_CENT * h, L.step * SEAM_CENT);
+    off += Math.max(-step, Math.min(step, target - off));
+  }
+  return { off, i, lean };
 }
 
 // ---- READY MEANS READY -------------------------------------------------
@@ -22829,6 +22926,13 @@ const SEAM_CUE_S = 2.5;
 const SEAM_CUE_MIN = 1.2;
 const SEAM_CUE_TOL = 0.030;
 const SEAM_CUE_LAT = 0.30;
+/* WAKING THE PARKED DECK (MIXER._wakeB): how far ahead of the seam, in wall
+   seconds, the placement path re-seeks the paused B onto its roll point —
+   late enough that the browser has not suspended it again, early enough that
+   the seek has landed (and the element refilled) before fire() — and how
+   close B must be for fire() to skip its own placement write (a seek, a
+   flush and a 'waiting' on a deck about to play; the take pulls the rest). */
+const SEAM_WAKE_S = 1.8, SEAM_WAKE_MIN = 0.3, SEAM_WAKE_TOL = 0.005;
 // WHERE B SHOULD BE for A at tA — the plan's own grid relation, phase-true.
 // Through the armed window both decks play at the seam's f = 0 rates (A at
 // glideRates' rateA, which is 1 there, B at rateB, both times the same pitch
@@ -25810,6 +25914,7 @@ const MIXER = {
        A hand's parked blend ('manual') still hands over (xfaderCancelMode). */
     if (this.phase === 'running' && XFADER_STEP_ASIDE.indexOf(reason) >= 0) return;
     this._stopSampler();
+    player.flushMixUi();                               // a commit's UI still waiting for its latch is drawn, whatever ends the seam
     if (this._fireT){ clearInterval(this._fireT); this._fireT = null; }
     this._fireAt = null;
     // a cue rolling for the plan being let go of is stopped and parked again
@@ -25982,6 +26087,7 @@ const MIXER = {
       const exitAt = this.exitTime(d.a.duration, this.plan, player.tracks[player.cur]);
       this._warmB(exitAt - t);                   // the second stage of the warm, once, when A can spare the pipe
       this._cueWatch(d, t, exitAt);              // the cued deck: B let go silently ahead of the seam (_cueTick)
+      this._wakeB(d, t, exitAt);                 // …or, on the placement path, B woken on its roll point (fire then writes nothing)
       /* THE SEAM FIRES FROM A FRESH READ. Here, inside the animation frame, A's
          currentTime was cached at the top of the frame (the beat clock read it
          first) — up to a frame's work stale, and fire() places B from it, so
@@ -26261,7 +26367,7 @@ const MIXER = {
   // a fresh plan, a fresh cue: the veto stays only while it is still the record the hand touched
   _cueReset(B){
     this._cueStop();
-    this._cueDone = false; this._cueRolls = 0;
+    this._cueDone = false; this._cueRolls = 0; this._wokeAt = null;
     if (this._cueVetoRec && this._cueVetoRec !== B) this._cueVetoRec = null;
   },
   // where _preload parks B for this plan, or null for the old park
@@ -26565,7 +26671,7 @@ const MIXER = {
     if (p.type === 'beatmix' && !seamStreamReady({ type: p.type, readyState: nd.a.readyState,
                            buffered: nd.a.buffered,
                            // the window starts where B will actually be rolled from (a cue: where it already is)
-                           from: cue ? nd.a.currentTime : seamEntry(p, od.a.currentTime),
+                           from: cue ? nd.a.currentTime : this._rollPoint(p, od.a.currentTime),
                            need: Math.max(1, p.seconds || 2) + 0.5 + seamLeadFor(p) })){
       // a cue cannot wait a bar rolling (a rolling deck spends the buffer the
       // wait is buying): it is parked again, and RE-CUED for the new bar line
@@ -26602,7 +26708,8 @@ const MIXER = {
     this.lastF = 0; this.trim = 0; this.trimI = 0; this.lastBeatCheck = now;
     this._latched = false; this._aligns = 0; this._justSought = false; this._bT = -1; this._errs = [];
     this._bRead = -1; this._rolling = false; this._pull = 0; this._lastSampleAt = 0; this._dtEst = 0;
-    this._rescued = false;
+    this._rescued = false; this._firedAt = performance.now();   // (_barTrue: a booth hand after this moment owns the phase)
+    this._svLean = false; this._svAt = 0; this._svEvery = 0;   // the servo starts from rest (trim, trimI above)
     // the on-air record's own pitch (a hand's SYNC it was committed with): the
     // seam starts there and glides home (seamPitchCarry) — never snapped to 1×
     this._pA = (typeof DECKS !== 'undefined') ? DECKS.pitch(AE.active) : 1;
@@ -26619,10 +26726,13 @@ const MIXER = {
     // (a cue is already there: no placement, and its first error is no start latency to learn from)
     // a hand's record enters a fade from its cue (a beatmix's entry is the plan's, which already carries the cue)
     const hsIn = DECKS.slots[AE.decks.indexOf(nd)], handCue = hsIn && hsIn.owner === 'hand' && hsIn.cue > 0 ? hsIn.cue : 0;
-    if (!cue) try {
-      nd.a.currentTime = p.type === 'beatmix'
-        ? seamEntry(p, od.a.currentTime) + (this._startLat || 0) * (glideRates(p.bpmA, p.bpmB, 0).rateB || 1) * seamPitchCarry(this._pA, 0)
-        : handCue;
+    /* …AND NOT AT ALL WHEN IT IS ALREADY THERE. _wakeB parked B on this very
+       point a second ago; the write would be a seek on a deck about to play —
+       a pipeline flush and the spec's 'waiting' at the seam's entry, which is
+       what the soak flagged — for a few milliseconds the take pulls in. */
+    const rollAt = p.type === 'beatmix' ? this._rollPoint(p, od.a.currentTime) : handCue;
+    if (!cue && !(p.type === 'beatmix' && Math.abs(nd.a.currentTime - rollAt) < SEAM_WAKE_TOL)) try {
+      nd.a.currentTime = rollAt;
     } catch (e){}
     this._firstErr = !cue;
     this._bT = nd.a.currentTime;      // the latch watches for this to move
@@ -26716,7 +26826,9 @@ const MIXER = {
     this.outTrack = player.tracks[player.cur] || null;   // the booth watches the handover
     this._seamBy = 'auto';
     AE.active = 1 - AE.active;
-    player.commitMix(this.next);
+    player.commitMix(this.next, { deferUi: p.type === 'beatmix' });   // (the list, title and Now Playing wait for the latch: flushMixUi)
+    clearTimeout(this._uiT);
+    if (p.type === 'beatmix') this._uiT = setTimeout(() => player.flushMixUi(), 2500);   // …or 2.5 s, whatever the take does
     // the handle: the seam's curves own the level from here (both faders open
     // at the seam's origin — inaudible, see DECKS.autoStart), and run() paints
     // the handle from f so what is drawn is what is heard
@@ -26796,6 +26908,43 @@ const MIXER = {
     if (typeof COLOR !== 'undefined') COLOR.seam(B, p, this.overlap);
   },
 
+  /* WHERE fire() ROLLS B FROM for A at tA: the grids agree, plus the start
+     latency the seams have measured (_startLat), at B's rate.
+     PHASE-TRUE. seamEntry carries A's slip one for one — right for A's
+     lateness past a bar line, wrong for the lead-in, which B covers at ITS
+     rate: placed a lead early by seamEntry, B arrived lead × (1 − rateB)
+     off its downbeat — 8 ms in the fixture, 16 ms with the usual 1 s lead
+     at 124 → 126 — and a seam whose take was eaten by a block latched that
+     residual as it stood. So the slip seamEntry finds (clamped as it clamps
+     it) is carried at rateB / rateA, the map seamCueTarget rolls the cue on. */
+  _rollPoint(p, tA){
+    const lat = (this._startLat || 0) * (glideRates(p.bpmA, p.bpmB, 0).rateB || 1) * seamPitchCarry(DECKS.pitch(AE.active), 0);   // (the on-air pitch fire() reads as _pA: the wake rolls before it does)
+    if (!(p.bpmA > 0) || !(p.bpmB > 0)) return seamEntry(p, tA) + lat;
+    const g = glideRates(p.bpmA, p.bpmB, 0), b = p.startB || 0;
+    return Math.max(0, b + (seamEntry(p, tA) - b) * (g.rateB / g.rateA)) + lat;
+  },
+  /* WAKE THE PARKED DECK. A paused element parked for half a minute is
+     idle-suspended by the browser, and its play() then answers with the
+     whole resume on the seam's critical path — measured in Chromium: 618 ms
+     after a 600 ms block, against 20.6 ms for a deck that had just been
+     sought. (The bar-slide that would have rolled B through that block
+     cannot run: JS is blocked through audioT0.) So on the placement path,
+     once per exit and SEAM_WAKE_S to SEAM_WAKE_MIN wall seconds out, B is
+     sought — silently, it is paused at gain zero — to the exact point fire()
+     will roll it from; fire() then finds it there and writes nothing. Not a
+     cue's deck (it is rolling), and never a hand's record (fire moves it at
+     the seam, as ever, and not before). */
+  _wakeB(d, t, exitAt){
+    const p = this.plan, nd = AE.decks && AE.decks[1 - AE.active];
+    if (!p || p.type !== 'beatmix' || this._cue || this._wokeAt === exitAt || !d || !nd) return;
+    if (!nd.a.paused || !nd._warmed || nd._preloadOnce || nd.a.readyState < 1 || nd.a.seeking) return;
+    if (DECKS.slots[1 - AE.active].owner === 'hand') return;
+    const left = (exitAt - t) / (d.a.playbackRate || 1);
+    if (!(left <= SEAM_WAKE_S && left >= SEAM_WAKE_MIN)) return;
+    this._wokeAt = exitAt;
+    try { nd.a.currentTime = this._rollPoint(p, exitAt); } catch (e){}
+    window.__mixWoken = (window.__mixWoken || 0) + 1;   // the probes count the wakes
+  },
   // fire()'s rescue: the incoming deck refused to start, the outgoing still rolls (see fire)
   _refused(od, nd){
     const out = AE.decks.indexOf(od);
@@ -26931,22 +27080,17 @@ const MIXER = {
       const rolling = rollingNow;
       this._bT = bNow;
       const errs = this._errs || [];
-      // taking the lock is the sampler's job (_sample); holding it is this
-      // loop's, once a beat, and only after the take is done
-      if (errs.length >= 3 && (this._latched || this._aligns >= 3) && now - this.lastBeatCheck >= 60 / p.bpmB){
+      /* taking the lock is the sampler's job (_sample); HOLDING it is the
+         servo's (seamServo), stepped with every rate write above (_applyRates,
+         ~10 Hz): a glide, never the once-a-beat step it was. What is left here
+         is the take that has run out of seeks and is still pulling: latched,
+         once a beat — through _latch, so its pull is handed to the servo (it
+         used to stand: B detuned by up to 15 % for the rest of the blend) —
+         and never on a bar-true miss: a miss is the sampler's (a seek, the
+         rescue, or with no lever left a latch on the wrapped error). */
+      if (errs.length >= 3 && !this._latched && this._aligns >= 3 && now - this.lastBeatCheck >= 60 / p.bpmB){
         this.lastBeatCheck = now;
-        {
-          const errSec = median(errs);
-          // HOLDING the lock is tempo only — never a seek, audible or not: the
-          // take (and its seeks) belongs to the sampler, which reads B fresh
-          const r = seamPhaseTrim(errSec, this.trimI, f, { hardErr: Infinity });
-          this._latched = true;
-          // the fine servo (±0.6 %) holds a lock; a KNOCKED lock — a stall that
-          // left B a chunk of a beat out — gets a DJ's nudge on top, a few
-          // percent for a beat or two, rather than being carried the whole blend
-          this.trim = r.trim + seamNudge(errSec, p.bpmB); this.trimI = r.trimI;
-          window.__mixPhaseErrMs = Math.abs(errSec) * 1000;  // acceptance probe
-        }
+        if (!(this._barTrue() && seamBarMiss(median(errs), p))) this._latch(f);
       }
     }
     if (f >= 1 && !manual) this.finish();
@@ -26997,6 +27141,7 @@ const MIXER = {
     this.phase = 'manual';
     this._seamBy = 'hand';
     syncMixHud();
+    player.flushMixUi();                               // the hand has the seam: the commit's UI is drawn now
     window.__mixYielded = (window.__mixYielded || 0) + 1;   // the probes count the hand-overs
     return f;
   },
@@ -27048,8 +27193,16 @@ const MIXER = {
     this._bRead = bNow;
     this._rolling = moving;
     if (!moving) return;
-    const e = seamPhaseErr(aNow, bNow, p);
-    if (e == null) return;
+    /* BAR-TRUE UNTIL THE LATCH (seamBarErr): the take knows which beat B must
+       be on, so a B that rolled whole beats late reads whole beats out — a
+       miss, below — instead of in phase on the wrong beat. Wrapped after the
+       latch (the hold keeps the nearest beat), and wrapped wherever the plan's
+       bar no longer says where B belongs (_barTrue: a hand's seam, a loop, a
+       beat jump or any booth hand since fire). */
+    const bar = this._barTrue();
+    const raw = seamBarErr(aNow, bNow, p);
+    if (raw == null) return;
+    const e = bar ? raw : seamBarWrap(raw, p);
     const tNow = performance.now() / 1000;
     if (this._lastSampleAt){
       const dt = Math.min(0.5, tNow - this._lastSampleAt);
@@ -27058,8 +27211,15 @@ const MIXER = {
     this._lastSampleAt = tNow;
     (this._errs || (this._errs = [])).push(e);
     if (this._errs.length > 9) this._errs.shift();
+    (this._errTs || (this._errTs = [])).push(tNow);    // (the servo's filter window: the newest reads line up with the newest times)
+    if (this._errTs.length > 9) this._errTs.shift();
     // the seam's first honest reading is B's start latency (nothing has
     // corrected it yet): learned, slowly, for the next seam's placement
+    /* (LEFT AS IT IS, on purpose. Its first error under a stall is the long
+       task itself, and learning half of a 200 ms outlier would place the next,
+       stall-free seam's B ~100 ms early; the ±80 ms bound is what keeps it out.
+       It now reads the bar-true error, so a start whole beats late is refused
+       instead of being learned as a fraction of a beat.) */
     if (this._firstErr && this._errs.length >= 2){
       this._firstErr = false;
       const first = median(this._errs);
@@ -27080,12 +27240,11 @@ const MIXER = {
       const big = median(this._errs);
       if (Math.abs(big) > 0.05 && f < 0.35){
         this._rescued = true;
-        try { nd.a.currentTime = bNow + big; } catch (err){}
-        this._bRead = nd.a.currentTime;
-        this._errs = [];
-        this.trim = 0; this.trimI = 0;
-        this._applyRates(f);
-        return;
+        if (this._seekB(nd, bNow, big, ratesHeld())){
+          this._svLean = false;                          // the lean it had comes off along the law (the servo), never in one step
+          this._applyRates(f);
+          return;
+        }
       }
     }
     if (!this._latched && this._errs.length >= 2){
@@ -27109,29 +27268,72 @@ const MIXER = {
          is spent is latched, never pulled at. */
       const held = ratesHeld();
       if (held && this._justSought){ this._justSought = false; this._seekComp = clamp((this._seekComp || 0) + errSec, -0.1, 0.25); }
+      /* A MISS — B more than half a beat off the bar it must be on — is never
+         latched while a lever is left: the take's seek while B is unheard
+         (forward, for a late B), else the one rescue while B is the quieter
+         deck. With none left — the rescue spent, f past 0.35, or the aim off
+         either end of the file — it is latched on the WRAPPED error, as every
+         seam was before: the servo can only ever hold the nearest beat, and
+         steering by the bar there leaned B at its cap toward a beat tempo
+         alone cannot reach while the audible phase drifted (±20 ms). */
+      if (bar && seamBarMiss(errSec, p)){
+        if (equalPowerXfade(f).b < 0.06 && this._aligns < (held ? IOS_SEAM_SEEKS : 3) && this._seekB(nd, bNow, errSec, held)){ this._aligns++; return; }
+        if (!this._rescued && f < 0.35 && this._seekB(nd, bNow, errSec, held)){ this._rescued = true; return; }
+        this._latch(f);
+        return;
+      }
       const tau = Math.max(0.25, 3 * (this._dtEst || 0.03));
       const take = seamTake(errSec, f, this._aligns, held
         ? { tau, seekAbove: IOS_SEAM_SEEK, done: IOS_SEAM_SEEK, maxSeeks: IOS_SEAM_SEEKS }
         : { tau });
-      if (take.act === 'seek'){
-        // far out and still unheard: one jump gets it close (a seek costs the
-        // element a rebuffer, so it is kept for errors a pull would be slow on)
-        this._aligns++;
-        try { nd.a.currentTime = bNow + errSec + (held ? (this._seekComp || 0) : 0); } catch (err){}
-        this._justSought = held;
-        this._bRead = nd.a.currentTime;
-        this._errs = [];
-      } else if (take.act === 'pull' && !held){
+      // far out and still unheard: one jump gets it close (a seek costs the
+      // element a rebuffer, so it is kept for errors a pull would be slow on)
+      if (take.act === 'seek' && this._seekB(nd, bNow, errSec, held)){ this._aligns++; return; }
+      if (take.act !== 'latch' && !held){
         // close, and still unheard: lean on B's tempo, hard — nobody can hear
         // the pitch of a deck at -30 dB — and let the next reads say when it lands
-        this._pull = take.pull;
+        // (and a seek the file cannot take is pulled at instead)
+        this._pull = take.act === 'seek' ? clamp(errSec / tau, -0.15, 0.15) : take.pull;
         this._applyRates(f);
-      } else {
-        this._pull = 0;
-        this._latched = true;
-        this._applyRates(f);
-      }
+      } else this._latch(f);
     }
+  },
+  /* THE ONE WAY B IS MOVED while a seam runs — the take, a miss, the rescue:
+     to where the error says, plus, on held rates, the refill a seek is
+     learned to cost (_seekComp). The take's own seek folded that in and the
+     miss rescue aimed at bare bNow + err, so an iPhone's rescue landed its
+     refill behind. Only inside the file: a seek aimed past either end is
+     clamped by the element to a point B was never meant to be at, so it is
+     not taken (false) and not counted as an align. The reads are re-windowed. */
+  _seekB(nd, bNow, errSec, held){
+    const to = bNow + errSec + (held ? (this._seekComp || 0) : 0), dur = nd.a.duration;
+    if (!(to >= 0) || (isFinite(dur) && to > dur - 0.1)) return false;
+    try { nd.a.currentTime = to; } catch (err){ return false; }
+    this._justSought = held;
+    this._bRead = nd.a.currentTime;
+    this._errs = [];
+    return true;
+  },
+  /* THE LATCH — the take is done (on the bar, B heard, or no lever left) and
+     the hold begins. Every latch comes through here, so every latch lets go
+     of the take's pull: run()'s hold used to latch a take that had run out of
+     seeks with its pull still standing, and B played the rest of the blend up
+     to 15 % off (the walk home started from 0.852). The reads are
+     re-windowed: from here they are wrapped. */
+  _latch(f){
+    this._latched = true;
+    this._pull = 0;
+    this._errs = [];
+    this._applyRates(f);
+    player.flushMixUi();                               // the commit's UI, held off the take (commitMix's deferUi)
+  },
+  /* does the plan's bar still say where B must be? Not under a hand (the
+     handle, a loop, a beat jump, any booth hand since fire — DECKS.hand
+     stamps them all), and not once the take has latched */
+  _barTrue(){
+    if (this._latched || this.phase !== 'running') return false;
+    if ((typeof FX !== 'undefined' && FX.loop) || (typeof LOOPER !== 'undefined' && LOOPER.on)) return false;
+    return !(typeof DECKS !== 'undefined' && DECKS._handAt > (this._firedAt || 0));
   },
   // where the seam is, for the sampler: the audio clock, or the handle under a hand
   _fNow(){
@@ -27216,11 +27418,37 @@ const MIXER = {
     if (!incomingOnly) setPitchLock(od.a, keyLockFor(SPEED.keyLock, SPEED.rate, s && s.synced, s && s.pitch));
     setPitchLock(nd.a, keyLockFor(SPEED.keyLock, SPEED.rate, true, glideRates(p.bpmA, p.bpmB, 0).rateB * seamPitchCarry(this._pA, 0)));
   },
+  /* THE SERVO, STEPPED — the one writer of B's offset (`trim`, its
+     integrator `trimI`). Every rate write comes through here (_applyRates:
+     run()'s ~10 Hz, the take's reads, the latch, the rescue), so nothing
+     reaches B's rate but a slewed glide (seamServo). Until the latch it
+     carries the take's pull (none: a lean let go of); after, it steers by the
+     median of the last ~100 ms of reads, less what B has gained on its offset
+     since the newest (the reads stop under a long frame, the rate does not);
+     a read over half a second old steers nothing. B's level is its curve's —
+     under a hand, its fader's real gain. */
+  _servoStep(f){
+    const now = performance.now() / 1000, dt = this._svAt ? now - this._svAt : 0;
+    this._svAt = now;
+    if (dt > 0) this._svEvery = Math.max(Math.min(2, dt), (this._svEvery || 0) * Math.exp(-dt / 2));   // the longest recent gap, decaying over ~2 s
+    const errs = this._errs || [], ts = (this._errTs || []).slice(-errs.length);
+    let err = NaN;
+    if (errs.length && ts.length === errs.length && now - ts[ts.length - 1] < 0.5){
+      const t1 = ts[ts.length - 1];
+      err = (this._latched ? median(errs.filter((e, k) => ts[k] >= t1 - 0.1)) : errs[errs.length - 1]) - (this.trim || 0) * (now - t1);
+    }
+    const gainB = this.phase === 'manual' ? xfaderGains(DECKS.fader.x, DECKS.fader.curve)[AE.active] : equalPowerXfade(f).b;
+    const r = seamServo({ off: this.trim, i: this.trimI, lean: this._svLean }, err, dt, gainB,
+      { pull: this._latched ? null : (this._pull || 0), frozen: ratesHeld(), every: this._svEvery });
+    this.trim = r.off; this.trimI = r.i; this._svLean = r.lean;
+    if (this._latched && isFinite(err)) window.__mixPhaseErrMs = Math.abs(err) * 1000;   // acceptance probe
+  },
   _applyRates(f){
     const p = this.plan, od = this.outDeck, nd = AE.decks && AE.decks[AE.active];
     if (!p || !od || !nd) return;
+    this._servoStep(f);                                // B's offset, glided (seamServo) — the one writer: the take's pull rides it too
     const g = glideRates(p.bpmA, p.bpmB, f), k = seamPitchCarry(this._pA, 0);   // the on-air record holds its own pitch too; the incoming comes home after (finish)
-    const rA = deckRate(g.rateA * k * SPEED.rate), rB = deckRate(g.rateB * (1 + this.trim + (this._pull || 0)) * k * SPEED.rate);
+    const rA = deckRate(g.rateA * k * SPEED.rate), rB = deckRate(g.rateB * (1 + this.trim) * k * SPEED.rate);
     if (Math.abs(rA - this._lastRateA) > 0.0004){ try { od.a.playbackRate = rA; } catch (e){} this._lastRateA = rA; }
     if (Math.abs(rB - this._lastRateB) > 0.0002){ try { nd.a.playbackRate = rB; } catch (e){} this._lastRateB = rB; }
   },
@@ -27240,6 +27468,7 @@ const MIXER = {
     const plan = this.plan, sceneHeld = !!this._sceneHeld;
     this._sceneHeld = false;
     this._stopSampler();
+    player.flushMixUi();
     this._cueStop(); this._cue = null;                 // (fire consumed any cue; nothing of it may outlive the seam)
     this._cueVetoRec = null;                           // the record a hand touched is on air now, or gone
     const od = this.outDeck, nd = AE.decks[AE.active];
