@@ -1348,10 +1348,18 @@ body.stage-screen.warming #stageWait{display:none!important}
   color:var(--ink,#eaf2ff);
 }
 #warmup .wu-head span{font-size:clamp(10px,1.7vmin,13px);letter-spacing:.14em;color:var(--faint,#5c6a86)}
+/* THE LOOKS OUTNUMBER THE SCREEN. Eight colours sit in the middle of it; a
+   hundred and twenty-five rooms are a list taller than any phone — centred
+   in a card that cannot scroll, their first and last rows hung off both
+   edges where no thumb (and no remote's focus) could reach them. So the grid
+   scrolls, and centres only what fits (`safe`; where that word is unknown,
+   the line before it stands: from the top). */
 #warmup .wu-grid{
   flex:1;min-height:0;display:grid;gap:max(8px,1.6vmin);
   grid-template-columns:repeat(auto-fit,minmax(min(30vw,150px),1fr));
-  align-content:center;
+  align-content:start;align-content:safe center;
+  overflow-y:auto;overscroll-behavior:contain;
+  padding:6px;margin:-6px;          /* room for a lifted tile and its focus ring inside the scroller's clip */
 }
 #warmup .wu-foot{
   flex:none;text-align:center;min-height:1.2em;
