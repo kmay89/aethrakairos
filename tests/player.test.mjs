@@ -68,6 +68,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' stageGrid, stageSlice, stageRole, stageApplyFeat, stageOffset, STAGE_FIELDS,' +
   ' stageRect, stageBounds, stageOrder, stageLayout, stageMoved, stageResolveRects, stageHandLocal, stagePlan,' +
   ' stageCodeTidy, stageCodeIs, stageNetWall, crowdPack, crowdClamp, stageSpread,' +
+  ' restartTimes, RESTART_KEEP, liveRestorePlan, LIVE_MAX_AGE_MS,' +
   ' DMX_FIXTURES, DMX_ROLES, MYSTIC_COLORS, DMX_STROBE_MAX_HZ, dmxProfile, dmxWire, dmxFootprint,' +
   ' dmxModeOf, dmxPatch, dmxUniverseUsed, dmxIntent, dmxStrobeHz, dmxNearestColor,' +
   ' dmxAutoAddress, dmxOverlaps, dmxDialPlan,' +
@@ -90,7 +91,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' CREATURE_FORMS, creatureGenome, creatureSeed, BARKLEY, BARKLEY_REGIMES, barkleyStep,' +
   ' EIGEN, EIGEN_LESSONS, eigenDot, eigenTql2, eigenLanczos, eigenSolve, eigenOccupation, eigenTimeUnit,' +
   ' colorScheme, schemeChord, warmTilt, actWarmth, ACT_WARMTH, WARM_MAX_DEG,' +
-  ' UP_EST, updateProgress, updateEstimate, updateWatchdogStep,' +
+  ' UP_EST, updateProgress, updateEstimate, updateWatchdogStep, offerSource,' +
   ' UP_SNOOZE_MS, UP_NAG_CAP, UP_APPLY_CAP, UP_QUIET_MS, updateReminder, ACT_CAP, activityPush, activityAgo,' +
   ' SKINS, skinResolve, skinHexRgb, skinCss,' +
   ' WARM_HUES, warmHue, warmBlend, WARM_PULL, warmDeal, togetherness, warmSpark, beatGrace, SCENE_SIGS, sceneSig,' +
@@ -105,6 +106,7 @@ const code = block('pure') + '\n' + block('dmx') + '\n' + block('solver') + '\n'
   ' WAVE_V, WAVE_HZ, WAVE_SR, WAVE_TILT, WAVE_PLANES, WAVE_MIPS, waveBiquad, wavePct, waveDetail, waveQuant, waveFromEnv, waveRange, waveGrid, waveBeatPos, waveWorkerSource,' +
   ' waveTrailMean, waveTrailMax, waveTilt, waveMip, waveNorm, wavePack, waveLevel, waveRangeAt, waveFoldPeaks, waveOnsets, waveBandColours, waveTiltAt, waveTiltLUT, waveGridStyle, waveDeckTime, waveRateStep, waveClock,' +
   ' VINYL_SONG_FRAMES, vinylSongRate, vinylToTape, makeVinylSong, vinylSongCommand, vinylSongProcess,' +
+  ' VINYL_SINC_TAPS, VINYL_SINC_PHASES, VINYL_SINC_CUT, vinylSincTable, vinylSincRead, vinylSongRead, vinylSongSeat,' +
   ' SYN_TUNING, synSectionAt, synAhead, synFeatAhead, synCue, synSeamGlide, synKeyTerm, synDealSeed, synLookahead,' +
   ' iosMajor, iosGraphAllowed, iosRatesOk, IOS_SAME_TEMPO, IOS_SAME_DRIFT, IOS_SEAM_SEEK, IOS_SEAM_SEEKS, iosSeamPlan, pickOverride, lagOverride, srcClean, crossoverSource,' +
   ' XO_TOL, XO_ACCEPT, XO_SEEKS, crossoverAligned, giveWinner, HIDE_RESOLVE_S, HIDE_RETRY_S, HIDE_TRIES, hideAction, pressGate, stayPutRule,' +
@@ -1194,6 +1196,62 @@ test('restore reconciliation: keeps the living, counts the vanished', () => {
   assert.equal(dropped, 2);
 });
 
+/* The shipped DB._tx and PERSIST.save, sliced out of the page and run against
+   stubs: what they do is what the browser gets. */
+function shippedMethod(src, name, next){
+  const i = src.indexOf('\n  ' + name + '(');
+  const j = src.indexOf('\n  ' + next, i + 1);
+  if (i < 0 || j < 0) throw new Error('method ' + name + ' not found');
+  return src.slice(i, j).trim().replace(/,$/, '');
+}
+const dbSrc = html.slice(html.indexOf('const DB = {'), html.indexOf('const DB = {') + 20000);
+const persistSrc = html.slice(html.indexOf('const PERSIST = {'), html.indexOf('const PERSIST = {') + 12000);
+
+test('the pagehide save lands: a transaction is committed in the task that wrote it', async () => {
+  const tx = new Function('return {' + shippedMethod(dbSrc, '_tx', 'async kvGet') + '};')()._tx;
+  const trace = [];
+  const mkDb = commit => ({ transaction(){
+    const t = { objectStore: () => ({ put: () => { trace.push('put'); return { result: 'k' }; } }) };
+    if (commit) t.commit = commit;
+    setTimeout(() => t.oncomplete && t.oncomplete(), 0);
+    return t;
+  } });
+  const r = await tx.call({ _db: mkDb(() => trace.push('commit')) }, 'kv', 'readwrite', s => s.put(1, 'transport'));
+  assert.deepEqual(trace, ['put', 'commit'], 'commit() right after the one request, in the same task');
+  assert.equal(r, 'k');
+  trace.length = 0;
+  await tx.call({ _db: mkDb(null) }, 'kv', 'readwrite', s => s.put(1, 'k'));
+  assert.deepEqual(trace, ['put'], 'an engine without commit() keeps its auto-commit');
+  await tx.call({ _db: mkDb(() => { throw new Error('InvalidStateError'); }) }, 'kv', 'readwrite', s => s.put(1, 'k'));
+});
+
+test('nothing is saved before boot has read the stored set — and never an empty queue over a kept one', () => {
+  const save = new Function('DB', 'return {' + shippedMethod(persistSrc, 'save', 'async restore') + '};');
+  const writes = [];
+  const DB = { kvSet: (k, v) => { writes.push(v.queue.length); return Promise.resolve(); } };
+  const P = Object.assign(save(DB), { restoring: false, ready: false, _had: 0, emptied: false, q: [] });
+  P.snapshot = () => ({ queue: P.q.slice() });
+  P.save();
+  assert.deepEqual(writes, [], 'a pagehide in the boot window writes nothing (the catalog has not loaded)');
+  P.ready = true; P._had = 7;                     // restore read a queue of seven
+  P.save();
+  assert.deepEqual(writes, [], 'an empty snapshot never replaces the kept seven');
+  P.q = ['a', 'b']; P.save();
+  assert.deepEqual(writes, [2], 'the set as it is, once boot has decided');
+  P.q = []; P.save();
+  assert.deepEqual(writes, [2], 'still no empty queue over a kept one');
+  P.emptied = true; P.save();
+  assert.deepEqual(writes, [2, 0], 'unless a hand emptied it');
+  P.restoring = true; P.q = ['c']; P.save();
+  assert.deepEqual(writes, [2, 0], 'and nothing while a restore is laying the set out');
+  // boot flips the gate only once it has decided — never in the failed-catalog or local-file branches
+  const boot = html.slice(html.indexOf('(async function boot(){'));
+  const okAt = boot.indexOf('if (okLoad){'), sets = [...boot.matchAll(/PERSIST\.ready = true/g)].map(m => m.index);
+  assert.equal(sets.length, 3, 'ritual, shared track, and after restore()');
+  assert.ok(sets.every(i => i > okAt && i < boot.indexOf('registerSW();', okAt)), 'all inside the catalog-loaded branch');
+  assert.ok(/const restored = await PERSIST\.restore\(\);\s*PERSIST\.ready = true;/.test(boot), 'after restore() returns, not before');
+});
+
 // ---------------------------------------------------------------- colour engine
 
 test('camelot wheel maps to the colour wheel — the crate chip mapping', () => {
@@ -1941,6 +1999,17 @@ test('the score: tonal voices interpolate, the punch holds its step', () => {
   assert.equal(S.envSample(env, 99).bass, 0, 'past the end reads the last step');
   assert.equal(S.envSample(null, 1), null);
   assert.equal(S.envSample({ hz: 4, b: '1' }, 1), null, 'partial env refused');
+});
+
+test('the score: the shipped demo\'s label is the rate its steps really have', () => {
+  // DEMO_TRACK's env is features.band_env output: seven 512-sample hops a step,
+  // 12.3047 Hz. Labelled 12, every reader (t·hz) put its light seconds late.
+  const src = html.slice(html.indexOf('const DEMO_TRACK = {'));
+  const dur = Number(src.match(/duration: ([\d.]+)/)[1]);
+  const env = JSON.parse(src.match(/env: (\{.*\}),\n/)[1]);
+  for (const k of ['b', 'm', 't', 'o'])
+    assert.ok(Math.abs(env[k].length - dur * env.hz) <= 3, k + ': ' + env[k].length + ' steps for ' + dur + ' s at ' + env.hz + ' Hz');
+  assert.ok(Math.abs(env.hz - 12.3047) < 1e-9, 'the pipeline\'s rate: ' + env.hz);
 });
 
 // ---------------------------------------------------------------- media clock + mix-now
@@ -4096,6 +4165,64 @@ test('updateGate: a DJ in the booth is not a quiet room, and a hidden page never
   for (const k of ['BOOTH.open', "s.owner === 'hand'", 'VINYL.engaged', 'LOOPER.engaged()', 'FX.loop', "MIXER.phase === 'running'", "DECKROUTE.phase !== 'direct'"])
     assert.ok(body.includes(k), 'boothInUse reads ' + k);
 });
+test('updateGate: a booth driving stage screens, wired screens or a crowd never reloads itself', () => {
+  /* nothing plays on the booth while it drives a room's screens, so every
+     listener gate read "quiet", the page reloaded, and every screen went dark */
+  assert.equal(S.updateGate({ ready: true, stage: true, quietFor: 3e5, touchedAgo: 1e5, now: 1 }), 'wait');
+  assert.equal(S.updateGate({ ready: true, stage: true, armed: 'afterTrack', trackChanged: true, quietFor: 3e5, touchedAgo: 1e5, now: 1 }), 'wait',
+    'not even "after this track": the boundary does not make the screens reconnect');
+  // stage:false is exactly today's gate, verdict for verdict
+  const keys = { playing: [false, true], quietFor: [0, 3e5], touchedAgo: [0, 1e5], armed: ['', 'afterTrack'],
+    trackChanged: [false, true], show: [false, true], busy: [false, true], booth: [false, true], hidden: [false, true],
+    applies: [0, S.UP_APPLY_CAP], snoozedUntil: [0, 9e9], native: [false, true], requested: [false, true] };
+  const names = Object.keys(keys);
+  for (let m = 0; m < (1 << names.length); m++){
+    const o = { ready: true, now: 1 };
+    names.forEach((k, i) => { o[k] = keys[k][(m >> i) & 1]; });
+    assert.equal(S.updateGate({ ...o, stage: false }), S.updateGate(o), 'stage:false changes nothing: ' + JSON.stringify(o));
+  }
+  assert.equal(S.UP_APPLY_CAP, 3, 'the loop brake is unchanged');
+  // wired after the booth, read live, and said on the card
+  assert.match(html, /booth: boothInUse\(\),\s*hidden: !!document\.hidden,\s*stage: stageInUse\(\),/, 'autoApplyVerdict feeds the stage');
+  assert.match(html, /if \(o\.booth\) return 'wait';\s*\/\*[\s\S]*?\*\/\s*if \(o\.stage\) return 'wait';\s*if \(o\.armed === 'afterTrack'\)/, 'checked after the booth, before the wish');
+  const si = html.indexOf('function stageInUse(){');
+  assert.ok(si > 0, 'stageInUse exists');
+  const src = html.slice(si, html.indexOf('\n}\n', si) + 3);
+  assert.doesNotMatch(src, /peers\.size/, 'never the raw peer map: it refills from screens still saying here');
+  assert.doesNotMatch(src, /tuned/, 'a phone tuned to a crowd rejoins by its own address');
+  const run = (stage, wire, crowd, native) => new Function('STAGE', 'WIRE', 'CROWD', 'NATIVE', src + '\nreturn stageInUse();')(
+    Object.assign({ on: true, screen: () => false, live: () => 0, pips: [], wins: [], placed: {}, peers: new Map([['s1', {}], ['s2', {}]]) }, stage),
+    Object.assign({ code: null, count: () => 0 }, wire), Object.assign({ on: false, tuned: false }, crowd),
+    Object.assign({ ready: () => false }, native));
+  assert.equal(run({}), false, 'a stage with nothing lit (the peer map is full of stale entries) does not hold');
+  assert.equal(run({ on: false, live: () => 2 }), false, 'no stage, no hold');
+  assert.equal(run({ live: () => 1 }), true, 'a screen heard from');
+  assert.equal(run({ pips: [{}] }), true, 'a corner window');
+  assert.equal(run({ wins: [{ closed: false }] }), true, 'a stage window of ours, still open, before it has spoken');
+  /* A WINDOW SHUT BY ITS OWN CLOSE BOX sends 'screen-gone', which drops the
+     peer and nothing else: STAGE.on and STAGE.placed stay set until Stage off,
+     and counting the placed entry held every update for the rest of the night. */
+  assert.equal(run({ wins: [{ closed: true }], placed: { s1: { display: 1 } } }), false,
+    'a placed monitor whose window was closed is not a screen');
+  assert.equal(run({ wins: [{ closed: true }, { closed: false }], placed: { s1: { display: 1 }, s2: { display: 2 } } }), true,
+    '…while one still open is');
+  assert.equal(run({ placed: { s1: { display: 1 } } }, {}, {}, { ready: () => true }), true,
+    'the shell\'s monitors count: it stops the stage itself when one closes');
+  assert.equal(run({}, { code: 'ABCD' }), true, 'a wire code out with nobody joined yet still holds — it is being read aloud');
+  assert.equal(run({}, { count: () => 1 }), true, 'a screen joined over the wire');
+  assert.equal(run({ on: false }, {}, { on: true }), true, 'a crowd following the pulse');
+  assert.equal(run({ on: false }, {}, { tuned: true }), false, 'a phone in the crowd is not a booth');
+  assert.equal(run({ screen: () => true, live: () => 1 }), false, 'a stage screen is answered in autoApplyVerdict, not here');
+  // the card says why nothing lands by itself, and what a tap costs
+  const note = 'The stage is lit — nothing applies by itself while screens are watching. Update now applies it at once; the screens will drop and need reconnecting.';
+  assert.ok(html.includes('<div class="up-fine" id="upStageNote" hidden>' + note + '</div>'), 'the static note, beside the SHOW note');
+  assert.match(html, /const stageNote = document\.getElementById\('upStageNote'\);\s*if \(stageNote\) stageNote\.hidden = UPDATE\.source === 'native' \|\| !stageInUse\(\);/);
+  assert.match(html, /for \(const id of \['upDeferNote', 'upShowNote', 'upStageNote', 'upApplyNote', 'upLater', 'upAfter', 'upNow'\]\)/, '"up to date" hides it');
+  for (const f of readdirSync(join(root, 'docs/lang')).filter(f => f.endsWith('.json'))){
+    const pack = JSON.parse(readFileSync(join(root, 'docs/lang', f), 'utf8'));
+    assert.ok(typeof pack[note] === 'string' && pack[note] && pack[note] !== note, f + ' translates the stage note');
+  }
+});
 test('the update flow in the player: the quiet is counted from boot, coming back is a touch, a hand\'s record is music', () => {
   const up = html.slice(html.indexOf('const UPDATE = {'), html.indexOf('const UPDATE = {') + 4000);
   assert.match(up, /_bootAt: Date\.now\(\),\s*_lastTouchAt: Date\.now\(\),[^\n]*\n\s*_lastPlayingAt: Date\.now\(\),/, 'a fresh page is quiet SINCE BOOT, not quiet forever (it reloaded itself seconds after painting)');
@@ -4175,6 +4302,24 @@ test('updateGate + updateOffer: the Mac app is a different artefact, asked for b
     'an unnamed native claim is not a claim');
   const key = S.updateOfferKey('native-0.1.1', '0.2.0');
   assert.equal(S.updateOffer({ source: 'native', build: '0.2.0', running: run, key, tried: key }), 'applied');
+});
+test('the Mac button opens a new tab and never navigates the player', () => {
+  /* window.open(…, 'noopener') returns null by spec, so its "blocked" fallback —
+     location.href = 'mac.html' — ran on EVERY click and took the set with it.
+     The handler is a synchronous anchor click now, with nothing to fall back to. */
+  const at = html.indexOf("el.btnInstall.addEventListener('click', () => {");
+  assert.ok(at > 0, 'the handler is where it was');
+  const src = html.slice(at, html.indexOf('\n});', at));
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  assert.doesNotMatch(code, /location\s*\.|location\s*=/, 'the player tab is never navigated');
+  assert.doesNotMatch(code, /window\.open\(/, 'no window.open: its null is the spec, not a block');
+  assert.doesNotMatch(code, /\bawait\b/, 'nothing awaited before the click — the gesture must still be on the stack');
+  assert.match(code, /if \(IS_MAC\)\{\s*const a = document\.createElement\('a'\);\s*a\.href = 'mac\.html'; a\.target = '_blank'; a\.rel = 'noopener';[\s\S]*?document\.body\.appendChild\(a\);\s*a\.click\(\);\s*a\.remove\(\);\s*return;\s*\}/,
+    'an anchor, target=_blank rel=noopener, appended, clicked and removed — the promo card\'s own pattern');
+  // the PWA branch and the shell's exclusions are untouched
+  assert.match(code, /if \(!deferredInstall\) return;\s*deferredInstall\.prompt\(\);/);
+  assert.match(html, /const IS_MAC = !IS_IOS && !IS_NATIVE && /);
+  assert.match(html, /if \(IS_NATIVE\) return;\s*\/\/ the shell IS the install/);
 });
 test('stageGrid: a row is what a stage is, until a row becomes a slit', () => {
   assert.deepEqual(S.stageGrid(1), { cols: 1, rows: 1 });
@@ -5487,6 +5632,75 @@ test('updateOfferKey: two claims about the same swap are one string', () => {
     'the build we are running is half of what an offer IS');
   assert.notEqual(S.updateOfferKey('aaaa', 'bbbb'), S.updateOfferKey('aaaa', 'cccc'));
   assert.equal(typeof S.updateOfferKey(null, undefined), 'string', 'garbage still keys');
+});
+test('offerSource: a worker offer outranks a later claim only while a worker really waits', () => {
+  /* a sibling's tap — or a tab opened after the deploy, handing the worker over
+     quietly at launch — left this tab on 'worker' with nothing waiting: ready()
+     false, the badge dead, the verified shell unreachable but by a reload */
+  assert.equal(S.offerSource('worker', 'shell', true), 'worker', 'still waiting: the worker is the swap');
+  assert.equal(S.offerSource('worker', 'shell', false), 'shell', 'handed over elsewhere: the shell names it');
+  assert.equal(S.offerSource('worker', 'worker', false), 'worker');
+  for (const prev of ['', 'shell', 'native', undefined])
+    for (const w of [true, false])
+      assert.equal(S.offerSource(prev, 'shell', w), 'shell', 'only a worker is sticky: ' + prev + '/' + w);
+  assert.equal(S.offerSource('', 'worker', true), 'worker');
+  // raiseOffer asks it with the live registration, and repaints after
+  const ro = html.slice(html.indexOf('function raiseOffer(source, build, print){'), html.indexOf('function maybeAutoApply(){'));
+  assert.match(ro, /if \(source\) UPDATE\.source = offerSource\(UPDATE\.source, source, !!\(swReg && swReg\.waiting\)\);/);
+  assert.match(ro, /UPDATE\.paint\(\);\s*\}\s*$/, 'the dot comes back: raiseOffer still ends in a repaint');
+  // offline, a parked worker is still offered by name only while it truly waits
+  assert.match(html, /if \(source === 'worker' && swReg && swReg\.waiting\s*&& updateOfferKey\(MB8_BUILD, 'worker'\) !== UPDATE\.tried\) raiseOffer\('worker', '', ''\);/);
+});
+test('sw.js revalidateShell: an equal strong ETag answers before any body is read', async () => {
+  /* every check read the 4 MB shell as two UTF-16 strings plus three tee'd
+     clones just to learn nothing had changed — ~30 MB transient on a phone,
+     even on a 304. The real worker runs here against a stubbed cache and fetch. */
+  const sw = readFileSync(join(root, 'docs/sw.js'), 'utf8');
+  const shell = b => "<!doctype html><script>const MB8_BUILD = '" + b + "';</script>";
+  async function check({ fresh, freshTag, cachedBody, cachedTag, ct = 'text/html; charset=utf-8' }){
+    const n = { text: 0, clone: 0, cancel: 0, put: [], msg: [] };
+    const res = (body, tag, type) => {
+      const r = { ok: true, status: 200,
+        headers: { get: k => ({ 'content-type': type, etag: tag || null })[k.toLowerCase()] ?? null },
+        body: { cancel(){ n.cancel++; return Promise.resolve(); } },
+        clone(){ n.clone++; return res(body, tag, type); },
+        async text(){ n.text++; return body; } };
+      return r;
+    };
+    const store = new Map();
+    if (cachedBody != null) store.set('./index.html', res(cachedBody, cachedTag, 'text/html'));
+    const cache = { match: async u => store.get(u), put: async (u) => { n.put.push(u); } };
+    const ctx = vm.createContext({
+      self: { addEventListener(){}, clients: { matchAll: async () => [{ postMessage: m => n.msg.push(m) }] } },
+      caches: { open: async () => cache, keys: async () => [] },
+      fetch: async () => res(fresh, freshTag, ct), Request: function (u){ this.url = u; },
+      Promise, RegExp, String, console,
+    });
+    vm.runInContext(sw, ctx);
+    await ctx.revalidateShell();
+    return n;
+  }
+  const A = shell('aaaa111111'), B = shell('bbbb222222');
+  let n = await check({ fresh: A, freshTag: '"sha-a"', cachedBody: A, cachedTag: '"sha-a"' });
+  assert.deepEqual([n.text, n.clone, n.put.length, n.msg.length, n.cancel], [0, 0, 0, 0, 1],
+    'same strong ETag: no text(), no clone, no put, no word — the unread body is cancelled');
+  for (const [fresh, cached] of [['W/"sha-a"', 'W/"sha-a"'], ['', ''], ['"sha-a"', ''], ['', '"sha-a"']]){
+    n = await check({ fresh: A, freshTag: fresh, cachedBody: A, cachedTag: cached });
+    assert.deepEqual([n.text, n.put.length, n.msg.length, n.cancel], [2, 0, 0, 0], 'weak or missing ETag: the byte compare, as before (' + fresh + '|' + cached + ')');
+  }
+  n = await check({ fresh: B, freshTag: '"sha-b"', cachedBody: A, cachedTag: '"sha-a"' });
+  assert.deepEqual(n.put, ['./index.html', './'], 'a moved strong ETag recaches');
+  assert.equal(n.msg.length, 1, '…and announces');
+  assert.equal(n.msg[0].type, 'SHELL_FRESH');
+  assert.equal(n.msg[0].build, 'bbbb222222');
+  n = await check({ fresh: B, freshTag: '"sha-a"', cachedBody: A, cachedTag: 'W/"sha-a"' });
+  assert.equal(n.msg.length, 1, 'a weak cached tag never vouches for new bytes');
+  n = await check({ fresh: A, freshTag: '"sha-a"', cachedBody: null });
+  assert.deepEqual([n.put.length, n.msg.length], [2, 0], 'a cold cache is populated quietly — no reference, no verdict');
+  n = await check({ fresh: '<html>captive portal</html>', freshTag: '"x"', cachedBody: A, cachedTag: '"sha-a"' });
+  assert.deepEqual([n.put.length, n.msg.length], [0, 0], 'a page without the build marker is never cached');
+  n = await check({ fresh: A, freshTag: '"sha-a"', cachedBody: A, cachedTag: '"sha-a"', ct: 'application/json' });
+  assert.deepEqual([n.text, n.cancel, n.put.length], [0, 0, 0], 'not html: out before anything');
 });
 
 // ------------------------------------------------ update progress + watchdog
@@ -8389,6 +8603,108 @@ test('a boot that finds the alive mark names a restart the browser made', () => 
   assert.equal(v.cur, 'Möbius Walking'); assert.equal(v.playing, true); assert.equal(v.build, 'b1');
   assert.ok(Number.isNaN(R({ alive: { t: 'no' }, now }).ageMs), 'an unreadable mark still names the restart, just not its age');
   assert.equal(R({ alive: 'junk', now }), null, 'a mark that is not a record is ignored');
+});
+
+test('no phantom restarts: a screen, a corner window and a duplicated tab are not a browser restart', () => {
+  const R = S.restartVerdict, now = 1_000_000, alive = { t: now - 4000, id: 'k1', playing: true };
+  assert.equal(R({ alive, now, role: 'screen' }), null, 'a stage screen runs no set');
+  assert.equal(R({ alive, now, isFrame: true }), null, 'a corner window shares the booth\'s sessionStorage');
+  assert.equal(R({ alive, now, ownerAlive: true }), null, 'a mark whose owner still holds its lock is a copy');
+  assert.ok(R({ alive, now, role: 'booth', isFrame: false, ownerAlive: false }), 'the booth itself, killed: named');
+  // the recent restarts the loop guard reads: oldest first, capped, junk dropped
+  const T = S.restartTimes;
+  assert.deepEqual(T(null, 5), [5]);
+  assert.deepEqual(T([1, 'x', 2, null], 3), [1, 2, 3], 'unreadable entries are dropped');
+  const many = Array.from({ length: 20 }, (_, i) => i);
+  assert.equal(T(many, 99).length, S.RESTART_KEEP);
+  assert.equal(T(many, 99).at(-1), 99, 'the newest is kept');
+  // the alive block runs only in the booth's own top window, and never reads STAGE (declared far below: a TDZ throw)
+  const blk = html.slice(html.indexOf("const ALIVE_KEY = 'mb8_alive';"), html.indexOf('setInterval(maybeAutoApply, 5000);'));
+  assert.ok(blk.includes("if (stageRole(location.search).role !== 'screen' && window.top === window) (function(){"));
+  assert.ok(!/\bSTAGE\./.test(blk.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')), 'no STAGE in the alive block');
+  assert.ok(/held\(prior\.id\)[\s\S]*setTimeout\(r, 250\)[\s\S]*held\(prior\.id\)/.test(blk), 'the lock is asked twice: a dying page lets go late');
+  assert.ok(/pagehide[^\n]*ALIVE\.letGo\(\)/.test(blk), 'let go in pagehide, so the page can enter the back-forward cache');
+  // a screen keeps its activity lines in memory: the shared store is the booth's
+  const act = html.slice(html.indexOf('const ACTIVITY = {'), html.indexOf('const ACTIVITY = {') + 4000);
+  assert.ok(/_queueSave\(\)\{\s*if \(this\._pending \|\| !this\._keeps\(\)\) return;/.test(act));
+});
+
+/* the booth's snapshot (BOOTH.snapshot, v2) as liveRestorePlan reads it */
+const booth2 = (o) => Object.assign({ v: 2, ts: 1_000_000, open: true, air: 0, phase: 'idle', focus: 1,
+  fader: { x: 0.5, curve: 'power' },
+  decks: [{ key: 'alpha', pos: 8.227, rolling: true, owner: 'air', pitch: 1, synced: false, cue: 0 },
+          { key: 'beta', pos: 12.39, rolling: true, owner: 'hand', pitch: 0.9843, synced: true, cue: 12.1 }],
+  fx: { unit: 'echo', amt: { echo: 0.6 }, mix: { echo: 0.4 }, auto: false, eq: { lo: -40, mid: 0, hi: 0 }, filterX: [0, -0.3], room: 'hall', pingpong: false },
+  loop: null, stage: { on: true, n: 2, pip: false } }, o || {});
+
+test('liveRestorePlan: the whole booth comes back — both decks, SYNC, the handle, the rack, the stage', () => {
+  const P = S.liveRestorePlan, now = 1_000_000 + 5000;
+  const p = P({ booth: booth2(), now });
+  assert.equal(p.air.key, 'alpha'); assert.equal(p.air.pos, 8.227);
+  assert.ok(p.idle && p.idle.key === 'beta' && p.idle.rolling && p.idle.synced && p.idle.pitch === 0.9843 && p.idle.cue === 12.1 && p.idle.pos === 12.39);
+  assert.deepEqual(p.fader, { x: 0.5, curve: 'power' });
+  assert.equal(p.focus, 1);
+  assert.equal(p.fx.unit, 'echo'); assert.equal(p.fx.auto, false); assert.equal(p.fx.eq.lo, -40); assert.deepEqual(p.fx.filterX, [0, -0.3]);
+  assert.deepEqual(p.stage, { n: 2, pip: false });
+  assert.ok(p.open && p.more && !p.light && !p.mirrored);
+  // B on air: mirrored onto A (boot seats the air on A) — decks, handle, focus and filters with it
+  const m = P({ booth: booth2({ air: 1, focus: 0, fader: { x: 0.8, curve: 'cut' },
+    decks: [{ key: 'beta', pos: 3, rolling: true, owner: 'hand', pitch: 1, synced: true, cue: 1 }, { key: 'alpha', pos: 40, rolling: true, owner: 'air' }] }), now });
+  assert.ok(m.mirrored && m.air.key === 'alpha' && m.idle.key === 'beta');
+  assert.ok(Math.abs(m.fader.x - 0.2) < 1e-9 && m.fader.curve === 'cut'); assert.equal(m.focus, 1);
+  assert.deepEqual(m.fx.filterX, [-0.3, 0]);
+  // nothing on air, an old snapshot, the old format: nothing to lay out
+  assert.equal(P({ booth: booth2({ decks: [{}, {}] }), now }), null);
+  assert.equal(P({ booth: booth2(), now: 1_000_000 + S.LIVE_MAX_AGE_MS + 1 }), null, 'six hours on is another evening');
+  assert.equal(P({ booth: { v: 1 }, now }), null);
+});
+
+test('liveRestorePlan: a seam settles to the louder record; an ARMED mixer is no seam — the hand\'s cued record and the air\'s SYNC stay', () => {
+  const P = S.liveRestorePlan, now = 1_000_000;
+  const seam = P({ booth: booth2({ phase: 'running', fader: { x: 0.7, curve: 'power' } }), now });
+  assert.equal(seam.air.key, 'beta', 'the louder record takes the air');
+  assert.ok(seam.idle === null && seam.fader.x === 0, 'the seam is not revived: the handle home, the other let go');
+  assert.equal(P({ booth: booth2({ phase: 'manual', fader: { x: 0.3, curve: 'power' } }), now }).air.key, 'alpha');
+  // armed against the hand's own record, parked at its cue: everything kept
+  const armed = P({ booth: booth2({ phase: 'armed', fader: { x: 0, curve: 'power' },
+    decks: [{ key: 'alpha', pos: 50, rolling: true, owner: 'air', pitch: 1.02, synced: true },
+            { key: 'beta', pos: 12.1, rolling: false, owner: 'hand', pitch: 0.98, synced: true, cue: 12.1 }] }), now });
+  assert.ok(armed.idle && armed.idle.key === 'beta' && armed.idle.cue === 12.1 && armed.idle.synced, 'the hand\'s cued record stays');
+  assert.ok(armed.air.synced && armed.air.pitch === 1.02, 'and the record on air keeps its SYNC');
+  // the mixer's own armed next is the mixer's: it arms again by itself
+  const auto = P({ booth: booth2({ phase: 'armed', decks: [{ key: 'alpha', pos: 50, rolling: true, owner: 'air' }, { key: 'beta', pos: 0, owner: 'free' }] }), now });
+  assert.ok(auto.idle === null && auto.fader.x === 0 && auto.focus === -1);
+});
+
+test('liveRestorePlan: a held loop lays the air inside it; a roll is never brought back; the loop guard brings back the air alone', () => {
+  const P = S.liveRestorePlan, now = 1_000_000;
+  // the playhead ran on muted past the out-point (an old copy): folded back onto the loop it was holding
+  const L = P({ booth: booth2({ loop: { start: 5.82, len: 1.94, beats: 4, roll: false },
+    decks: [{ key: 'alpha', pos: 11.33, rolling: true, owner: 'air' }, {}] }), now });
+  assert.deepEqual(L.loop, { start: 5.82, len: 1.94, beats: 4 });
+  assert.ok(L.air.pos >= 5.82 && L.air.pos < 5.82 + 1.94 && Math.abs(L.air.pos - (5.82 + (11.33 - 5.82) % 1.94)) < 1e-9);
+  assert.equal(P({ booth: booth2({ loop: { start: 5, len: 0.25, beats: 0.5, roll: true } }), now }).loop, null, 'a roll is a gesture');
+  // two restarts inside ten minutes: a page the browser keeps killing gets back the record on air, nothing heavy
+  const g = P({ booth: booth2({ loop: { start: 5.82, len: 1.94, beats: 4 } }), now, restarts: [now - 9 * 60000, now - 1000] });
+  assert.ok(g.light && g.idle === null && g.loop === null && g.stage === null && !g.open && g.fx.unit === '' && g.fader.x === 0);
+  assert.equal(g.fx.eq.lo, -40, 'the EQ is a setting, not a load: it stays');
+  assert.ok(!P({ booth: booth2(), now, restarts: [now - 11 * 60000, now - 1000] }).light, 'one restart in ten minutes is not a loop');
+});
+
+test('the restore\'s guards: the mirror gated like save, the card holds the update gate and owns Space, a stale kept record is let go', () => {
+  const ps = html.slice(html.indexOf('const PERSIST = {'), html.indexOf('const RESUME = {'));
+  assert.ok(/mirror\(\)\{\s*if \(this\.restoring \|\| !this\.ready\) return;/.test(ps), 'no mirror before boot has read the set');
+  assert.ok(/useLive = [^;]*verdict \|\| !\(Number\(s\.ts\) > Number\(live\.ts\)\)/.test(ps), 'after a restart this tab\'s mirror wins; else the newer');
+  // the card up is a booth waiting: the gate holds even a listener's own "after this track"
+  assert.ok(/if \(typeof RESUME !== 'undefined' && RESUME\.card\) return true;/.test(html.slice(html.indexOf('function boothInUse(){'))));
+  assert.equal(S.updateGate({ ready: true, armed: 'afterTrack', trackChanged: true, playing: false, booth: true, now: 0 }), 'wait');
+  // Space on the card is the card's: never PLAY on deck A alone with the card left up
+  const kd = html.slice(html.indexOf('/* keyboard */'), html.indexOf("case ' ': ev.preventDefault(); player.toggle(); break;"));
+  assert.ok(/RESUME\.card && \(ev\.key === ' ' \|\| ev\.key === 'Enter'\)[\s\S]*closest\('#resumeCard'\)\) return;[\s\S]*RESUME\.go\(RESUME\.primary\(\)\)/.test(kd));
+  // an iPhone's kept record is let go once the record on air is not the one it was kept beside
+  const dr = html.slice(html.indexOf('  restore(o){\n    if (!o) return;'), html.indexOf('  _pendingFresh(){'));
+  assert.ok(dr.includes("if (o.air && o.air !== trackKey(player.tracks[player.cur])) return;"));
+  assert.ok(dr.includes("this._pendingIdle = Object.assign({}, o, { air: trackKey(player.tracks[player.cur]) });"));
 });
 
 // ---------------------------------------------------------------- the piano inside the ∞
@@ -11430,25 +11746,133 @@ await Promise.all(pending);
     const { outL } = runSong(V, sr / 2, 128, (i, st) => { if (i === 1024) S.vinylSongCommand(st.S, { op: 'engage' }); });
     const j = 1024 + 1024;                                // well past the 6 ms fade
     const f0 = frameOf(outL[j]), f1 = frameOf(outL[j + 2000]);
-    const edge = tsr + j * tsr / sr;
-    assert.ok(Math.abs(f0 - edge) < 8, 'it reads where the element is: frame ' + f0 + ' vs edge ' + edge.toFixed(0));
+    const edge = tsr + j * tsr / sr, hold = S.VINYL_SINC_TAPS >> 1;
+    assert.ok(Math.abs(f0 - (edge - hold)) < 8, 'it reads where the element is, the sinc\'s hold behind it: frame ' + f0 + ' vs edge ' + edge.toFixed(0));
     assert.ok(Math.abs((f1 - f0) - 2000 * tsr / sr) < 1.5, 'at the tape\'s rate, not the output\'s: ' + (f1 - f0));
     assert.ok(Math.abs(outL[1025]) < Math.abs(outL[j]) * 0.2, 'faded in, not stepped');
   });
-  test('song tape: a hand pulled backwards reads the song backwards; the head never passes the playhead', () => {
-    const V = { S: S.makeVinylSong(sr, tape(tsr * 4), null, tsr), vinylSongProcess: S.vinylSongProcess };
-    S.vinylSongCommand(V.S, { op: 'clock', at: 2, rate: 1, hard: true });
+  test('song tape: a hand pulled backwards reads the song backwards; the head never passes the playhead, and rides it the sinc\'s hold behind', () => {
+    // a ramp that never wraps (32000 frames, 1.33 s): the old one wrapped every 32000 frames, below the edge it was checked against, so it could never fail
+    const hold = S.VINYL_SINC_TAPS >> 1;
+    const V = { S: S.makeVinylSong(sr, tape(32000), null, tsr), vinylSongProcess: S.vinylSongProcess };
+    S.vinylSongCommand(V.S, { op: 'clock', at: 0.2, rate: 1, hard: true });
     const { outL } = runSong(V, sr, 128, (i, st) => {
       if (i === 1024) S.vinylSongCommand(st.S, { op: 'engage' });
       if (i === 4096) S.vinylSongCommand(st.S, { op: 'hand', v: -1 });
-      if (i === 24576) S.vinylSongCommand(st.S, { op: 'hand', v: 6 });     // flung forward, at the edge
+      if (i === 12288) S.vinylSongCommand(st.S, { op: 'hand', v: 6 });     // flung forward, onto the edge
     });
-    const a = frameOf(outL[12000]), b = frameOf(outL[16000]);
+    const a = frameOf(outL[6000]), b = frameOf(outL[10000]);
     assert.ok(b < a && Math.abs((a - b) - 4000 * tsr / sr) < 40, 'backwards at about 1x: ' + a + ' -> ' + b);
-    const edgeAt = i => 2 * tsr + i * tsr / sr;
+    const edgeAt = i => 0.2 * tsr + i * tsr / sr;
     let over = 0;
-    for (let i = 24576; i < sr; i += 64) if (frameOf(outL[i]) > edgeAt(i) + 1) over++;
-    assert.equal(over, 0, 'a forward flick lands on the playhead, never past it');
+    for (let i = 2048; i < sr; i += 16) if (frameOf(outL[i]) > edgeAt(i) - hold + 1) over++;
+    assert.equal(over, 0, 'a forward flick lands on the playhead, never past it, nor past the hold the sinc needs ahead of the head');
+    assert.ok(Math.abs(V.S.pos - (V.S.written - hold)) < 1e-6 && frameOf(outL[sr - 1]) > edgeAt(sr - 1) - hold - 4, 'and the head does reach the hold: ' + (V.S.written - V.S.pos).toFixed(2) + ' frames behind the edge');
+  });
+  // the song tape run block by block with the context's clock (now = the block's first frame)
+  const songT = (T, out) => { let now = 0; return { get now(){ return now; }, run(k, R){ for (let j = 0; j < k; j++){ const a = new Float32Array(128), b = new Float32Array(128); S.vinylSongProcess(T, a, b, 128, now); if (out) out.push(...a); if (R) R.push(...b); now += 128 / sr; } } }; };
+  /* ---- P12: the tape read clean — a windowed sinc where the tape is slower than the output ---- */
+  // a tone pressed at `tr`, played engaged at 1x into `or`: its level (dB) and everything else the read added (images, dB under the tone)
+  const songBand = (tr, or, f) => {
+    const t = new Int16Array(Math.round(tr * 1.5));
+    for (let i = 0; i < t.length; i++) t[i] = Math.round(16384 * Math.sin(2 * Math.PI * f * i / tr));
+    const T = S.makeVinylSong(or, t, null, tr), y = [];
+    S.vinylSongCommand(T, { op: 'clock', at: 0.1, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage' });
+    for (let b = 0; b < 100; b++){ const a = new Float32Array(128); S.vinylSongProcess(T, a, new Float32Array(128), 128); if (b >= 32) y.push(...a); }
+    // least squares at the tone's own frequency; the residue is what the read made up
+    const w = 2 * Math.PI * f / or;
+    let cc = 0, ss = 0, cs = 0, yc = 0, ys = 0;
+    for (let i = 0; i < y.length; i++){ const c = Math.cos(w * i), s = Math.sin(w * i); cc += c * c; ss += s * s; cs += c * s; yc += y[i] * c; ys += y[i] * s; }
+    const det = cc * ss - cs * cs, A = (yc * ss - ys * cs) / det, B = (ys * cc - yc * cs) / det;
+    let res = 0, sig = 0;
+    for (let i = 0; i < y.length; i++){ const fit = A * Math.cos(w * i) + B * Math.sin(w * i); res += (y[i] - fit) ** 2; sig += fit * fit; }
+    return { level: 20 * Math.log10(Math.hypot(A, B) / 0.5), image: 10 * Math.log10(res / sig) };
+  };
+  test('song tape: read by a windowed sinc below 1x — flat to 0.40 of the tape\'s rate, every image 50 dB down (a 10 kHz hi-hat came back at 14 kHz, 10 dB down)', () => {
+    for (const [tr, or] of [[24000, 48000], [32000, 48000], [24000, 44100], [32000, 44100]])
+      for (const u of [0.1, 0.25, 0.333, 0.4]){
+        const m = songBand(tr, or, u * tr), tag = tr / 1000 + ' kHz tape into ' + or / 1000 + ' kHz, ' + (u * tr / 1000).toFixed(1) + ' kHz: ';
+        assert.ok(m.level >= -1, tag + 'level ' + m.level.toFixed(2) + ' dB');
+        assert.ok(m.image <= -50, tag + 'images ' + m.image.toFixed(1) + ' dB');
+      }
+    const hh = songBand(24000, 48000, 10000);
+    assert.ok(hh.level > -0.5 && hh.image < -60, 'the hi-hat on a phone\'s tape: ' + hh.level.toFixed(2) + ' dB, images ' + hh.image.toFixed(1) + ' dB (it was -3.2 dB, an image at -10 dB)');
+  });
+  test('song tape: the sinc read — every row sums to 1, it keeps time with the Hermite, it is continuous across a frame, and it clamps at the tape\'s ends', () => {
+    const T = S.vinylSincTable(), N = S.VINYL_SINC_TAPS, P = S.VINYL_SINC_PHASES, o = new Float64Array(2);
+    for (let j = 0; j <= P; j++){
+      let sum = 0; for (let m = 0; m < N; m++) sum += j < P ? T[j * N + m] : T[(P - 1) * N + m] + T[(2 * P - 1) * N + m];
+      assert.ok(Math.abs(sum - 1) < 1e-12, 'row ' + j + ' sums to ' + sum);
+    }
+    // a line is read exactly by the Hermite: the sinc agrees to a hundredth of a frame at every phase (a kernel off by a tap is a frame out)
+    const line = new Int16Array(4000); for (let i = 0; i < line.length; i++) line[i] = i;
+    let off = 0; for (let p = 100; p < 200; p += 0.0137){ S.vinylSincRead(line, line, 4000, p, T, o); off = Math.max(off, Math.abs(o[0] - S.vinylRead(line, 4000, p))); }
+    assert.ok(off < 0.01, 'in time with the Hermite: ' + off.toFixed(5) + ' frames at worst');
+    // continuous on noise: across a frame, and across a phase
+    const noise = new Int16Array(4000); let z = 7; for (let i = 0; i < noise.length; i++){ z = (z * 1103515245 + 12345) >>> 0; noise[i] = (z / 4294967296 - 0.5) * 20000; }
+    let jump = 0;
+    for (const p of [500, 777, 1000 + 1 / P, 1200 + 17 / P]){ const u = S.vinylSincRead(noise, noise, 4000, p - 1e-9, T, o)[0], v = S.vinylSincRead(noise, noise, 4000, p, T, o)[0]; jump = Math.max(jump, Math.abs(u - v)); }
+    assert.ok(jump < 1e-3, 'continuous across a frame and a phase: ' + jump.toExponential(2));
+    // the ends are held, never wrapped: a tape that is +1000 then -1000 reads +1000 at its start and -1000 at its end
+    const two = new Int16Array(256); for (let i = 0; i < 256; i++) two[i] = i < 128 ? 1000 : -1000;
+    for (const p of [0, 0.5, 3.25]) assert.ok(Math.abs(S.vinylSincRead(two, two, 256, p, T, o)[0] - 1000) < 1e-9, 'start, at ' + p + ': ' + o[0]);
+    for (const p of [255, 254.5, 252.75]) assert.ok(Math.abs(S.vinylSincRead(two, two, 256, p, T, o)[0] + 1000) < 1e-9, 'end, at ' + p + ': ' + o[0]);
+    // and both channels are read by the one kernel
+    S.vinylSincRead(line, noise, 4000, 321.4, T, o);
+    const l = o[0], r = o[1];
+    assert.ok(l === S.vinylSincRead(line, line, 4000, 321.4, T, o)[0] && r === S.vinylSincRead(noise, noise, 4000, 321.4, T, o)[0], 'left is left, right is right');
+  });
+  test('song tape: the sinc and the faster reads cross over on the 6 ms ramp — forward, reverse, a slow drag, a flick: no NaN, no step, no overshoot', () => {
+    const f = 202.5, tone = new Int16Array(tsr * 30);
+    for (let i = 0; i < tone.length; i++) tone[i] = Math.round(16384 * Math.sin(2 * Math.PI * f * i / tsr));
+    const ramp = 1 / (S.VINYL_RAMP_SEC * sr);
+    const strokes = { forward: [[-1, 60], [3, 30], [1, 30]], reverse: [[-3, 30], [-1, 30]], 'a 0.3x drag': [[-1, 40], [0.3, 30], [2.02, 30], [0.3, 30]], 'a 6x flick': [[-1, 60], [6, 20], [1, 30]] };
+    for (const [name, list] of Object.entries(strokes)){
+      const T = S.makeVinylSong(sr, tone, null, tsr), out = [], B = songT(T, out);
+      S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
+      S.vinylSongCommand(T, { op: 'engage', gen: 1 });
+      B.run(20);
+      const i0 = out.length, top = Math.max(...list.map(s => Math.abs(s[0])));
+      let x = T.sincX, dx = 0, dpos = 0, last = T.pos;
+      const crossing = [];                       // the blocks the crossover ran in
+      for (const [v, k] of list){
+        S.vinylSongCommand(T, { op: 'hand', v });
+        for (let j = 0; j < k; j++){
+          const x0 = x; B.run(1); x = T.sincX;
+          dx = Math.max(dx, Math.abs(x - x0)); dpos = Math.max(dpos, Math.abs(T.pos - last)); last = T.pos;
+          if (x !== x0) crossing.push((out.length - i0) / 128 - 1);
+        }
+        const want = Math.abs(v) * T.step <= 1 ? 1 : 0;
+        assert.equal(T.sincX, want, name + ', ' + v + 'x: the read has crossed to ' + (want ? 'the sinc' : 'the faster read'));
+      }
+      const seg = out.slice(i0);
+      assert.ok(seg.every(Number.isFinite), name + ': no NaN');
+      assert.ok(dx <= 128 * ramp + 1e-9 && crossing.length >= 4, name + ': at the fade\'s pace, ' + (dx / ramp).toFixed(1) + ' samples of ramp a block, ' + crossing.length + ' blocks crossing');
+      assert.ok(dpos <= top * T.step * 128 + 1e-6, name + ': the head never jumps at a switch: ' + dpos.toFixed(2) + ' frames a block');
+      // across the crossover and a block either side (the air read's own block-wise steps while a flick slows are not this package's)
+      const bound = 1.2 * 2 * Math.PI * f * top / sr * 0.5 + 0.5 * ramp;
+      let step = 0, peak = 0;
+      for (const b of crossing) for (let i = Math.max(1, (b - 1) * 128); i < Math.min(seg.length, (b + 2) * 128); i++) step = Math.max(step, Math.abs(seg[i] - seg[i - 1]));
+      for (const v of seg) peak = Math.max(peak, Math.abs(v));
+      assert.ok(step < bound, name + ': no step — worst ' + step.toFixed(4) + ' (the tone\'s own ' + bound.toFixed(4) + ')');
+      assert.ok(peak <= 0.5 * 1.001, name + ': no overshoot — peak ' + peak.toFixed(5));
+    }
+  });
+  test('song tape: engage and rebase seat the head at the sinc\'s hold, the finger\'s place with it — a still finger holds a still record', () => {
+    const hold = S.VINYL_SINC_TAPS >> 1, T = S.makeVinylSong(sr, tape(tsr * 30), null, tsr), B = songT(T);
+    S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
+    S.vinylSongCommand(T, { op: 'engage', gen: 1 });
+    assert.equal(T.pos, T.written - hold, 'engaged at the hold');
+    B.run(40);
+    S.vinylSongCommand(T, { op: 'grab' }); S.vinylSongCommand(T, { op: 'handAt', x: -0.1 });
+    B.run(60);
+    const gap = T.handTo - T.pos;
+    S.vinylSongCommand(T, { op: 'rebase', at: 12 });
+    assert.ok(T.pos === 12 * tsr - hold && Math.abs((T.handTo - T.pos) - gap) < 1e-9, 'rebased onto the hold, the finger\'s place moved with the head');
+    const p0 = T.pos; let fast = 0;
+    for (let j = 0; j < 60; j++){ B.run(1); fast = Math.max(fast, Math.abs(T.platter.rate)); }
+    assert.ok(fast < 0.005 && Math.abs(T.pos - p0) < 1, 'and the record stays still under the finger: ' + fast.toFixed(4) + 'x at most, ' + (T.pos - p0).toFixed(2) + ' frames (seated at the room\'s 3 frames, the spring pushed it 13 frames against the hold)');
   });
   test('song tape: letting go fades the tape out to silence, the element takes the room back', () => {
     const V = { S: S.makeVinylSong(sr, tape(tsr * 4), null, tsr), vinylSongProcess: S.vinylSongProcess };
@@ -11515,8 +11939,6 @@ await Promise.all(pending);
     assert.match(html, /VINYL\.songVolume\(\);[^\n]*\n\s*applyUserMute\(\);/, 'applyVolume asks');
     assert.match(html, /a\.addEventListener\('volumechange', \(\) => \{ if \(d\.a === a && d\._userMuted && AE\.muted && !a\.muted\) a\.muted = true; \}\);/, 'an element unmuted under the user\'s mute is muted again');
   });
-  // the song tape run block by block with the context's clock (now = the block's first frame)
-  const songT = (T, out) => { let now = 0; return { get now(){ return now; }, run(k, R){ for (let j = 0; j < k; j++){ const a = new Float32Array(128), b = new Float32Array(128); S.vinylSongProcess(T, a, b, 128, now); if (out) out.push(...a); if (R) R.push(...b); now += 128 / sr; } } }; };
   test('song tape: a re-grab during a hold-release rebases onto where the element landed — no jump, no wind-up', () => {
     const T = S.makeVinylSong(sr, tape(tsr * 30), null, tsr), B = songT(T);
     S.vinylSongCommand(T, { op: 'clock', at: 10, rate: 1, hard: true });
@@ -11530,7 +11952,8 @@ await Promise.all(pending);
     B.run(110);
     const before = { pos: T.pos, to: T.handTo, from: T.handFrom };
     S.vinylSongCommand(T, { op: 'rebase', at: to });          // read at 'seeked'
-    assert.ok(Math.abs(T.pos - to * tsr) <= 3, 'the head is where the element landed: ' + ((T.pos - to * tsr) / tsr * 1000).toFixed(2) + ' ms');
+    const hold = S.VINYL_SINC_TAPS >> 1;
+    assert.ok(Math.abs(T.pos - (to * tsr - hold)) <= 1, 'the head is where the element landed, the sinc\'s hold behind it: ' + ((T.pos - to * tsr) / tsr * 1000).toFixed(2) + ' ms');
     assert.ok(Math.abs((T.handTo - before.to) - (T.pos - before.pos)) < 1e-6 && Math.abs((T.handFrom - before.from) - (T.pos - before.pos)) < 1e-6, 'the finger\'s place moved with it');
     const p0 = T.pos;
     B.run(150);                                                 // 0.4 s: the element plays on, the finger is still
@@ -11691,7 +12114,7 @@ await Promise.all(pending);
     p.port.onmessage({ data: { op: 'clock', at: 1, rate: 1, hard: true } });
     p.port.onmessage({ data: { op: 'engage' } });
     for (let i = 0; i < 8; i++) p.process([], [out]);
-    assert.ok(Math.abs(frameOf(out[0][127]) - (tsr + 8 * 128 * tsr / sr)) < 8, 'it plays the song at the playhead');
+    assert.ok(Math.abs(frameOf(out[0][127]) - (tsr + 8 * 128 * tsr / sr - (S.VINYL_SINC_TAPS >> 1))) < 8, 'it plays the song at the playhead (the sinc\'s hold behind it)');
     p.port.onmessage({ data: { op: 'eject' } });
     // engaged, an eject performs the release's fade first (it used to cut the tape dead), then lets the tape go
     const tail = []; for (let i = 0; i < 4; i++){ p.process([], [out]); tail.push(...out[0]); }
@@ -11716,6 +12139,24 @@ await Promise.all(pending);
     assert.ok(heard.slice(h0, k0 - 1).every(v => v > 0.7), 'the tape plays on to its moment');
     let st2 = 0; for (let i = h0; i < heard.length; i++) st2 = Math.max(st2, Math.abs(heard[i] - heard[i - 1]));
     assert.ok(st2 < 0.01 && heard.slice(-128).every(v => v === 0) && q.S === null, 'then fades out and is let go: worst step ' + st2.toFixed(4));
+    /* THE PROCESSOR IS THE SUITE'S ARITHMETIC, to the sample: the sinc at 1×,
+       a flick through the crossover onto the air read, and a drag back */
+    const reg3 = {}, f9 = new Int16Array(tsr * 4);
+    for (let i = 0; i < f9.length; i++) f9[i] = Math.round(12000 * Math.sin(2 * Math.PI * 9000 * i / tsr) + 4000 * Math.sin(2 * Math.PI * 311 * i / tsr));
+    new Function('AudioWorkletProcessor', 'registerProcessor', 'sampleRate', 'currentTime', src)(AWP, (n, c) => { reg3[n] = c; }, sr, 0);
+    const w = new reg3['mb8-vinyl-song'](), T = S.makeVinylSong(sr, f9, null, tsr), ow = [new Float32Array(128), new Float32Array(128)];
+    const both = m => { w.port.onmessage({ data: m }); S.vinylSongCommand(T, m, 0); };
+    w.port.onmessage({ data: { op: 'tape', L: f9, R: null, sr: tsr } });
+    both({ op: 'clock', at: 2, rate: 1, hard: true }); both({ op: 'engage' });
+    let same = 0, all = 0;
+    for (let b = 0; b < 120; b++){
+      if (b === 10) both({ op: 'hand', v: -1 }); if (b === 50) both({ op: 'hand', v: 4 }); if (b === 80) both({ op: 'hand', v: 0.3 });
+      w.process([], [ow]);
+      const a = new Float32Array(128), r = new Float32Array(128);
+      S.vinylSongProcess(T, a, r, 128, 0);
+      for (let i = 0; i < 128; i++){ all++; if (a[i] === ow[0][i] && r[i] === ow[1][i]) same++; }
+    }
+    assert.equal(same, all, 'the worklet plays what the suite tested, sample for sample');
   });
   test('deck processor: a torn-down chain says bye, and the processor lets its rings go and stops running', () => {
     const src = S.vinylWorkletSource();
@@ -13622,7 +14063,7 @@ test('the decks in the player: slots by identity, the restore onto the idle deck
   const decks = html.slice(html.indexOf('const DECKS = {'), html.indexOf('window.__mb8Decks'));
   assert.ok(decks.includes('slots: [deckSlot(() => player.tracks), deckSlot(() => player.tracks)],'), 'R9: slots hold records');
   assert.ok(!decks.includes('{ trackIdx: -1, owner:'), 'R9: no index-only slot left');
-  assert.ok(decks.includes("this.load(this.idle(), t, { at: r.cue, by: 'restore' });"), 'R10: the hand\'s record returns to the idle deck');
+  assert.ok(decks.includes("const slot = this.idle();") && decks.includes("this.load(slot, t, { at: r.pos != null ? r.pos : r.cue, by: 'restore' })"), 'R10: the hand\'s record returns to the idle deck (where it stood, else at its cue)');
   assert.ok(!decks.includes('const slot = r.slot === 1 ? 1 : 0;'), 'R10: the saved letter is not where it goes');
   assert.ok(decks.includes('if (!cued) s.cue = 0;'), 'R29: a transport start cues the record at its top');
   // (through deckRate, the one door every deck rate passes: on an iPhone with the decks in the graph it holds 1×)
@@ -13982,10 +14423,10 @@ test('the re-seek wrap never touches a deck whose tape holds the loop — not ev
   assert.equal(legacy.seeks, 1, 'no tape: the re-seek loop still holds it');
   assert.ok(Math.abs(legacy.ct - 8) < 1e-9);
   // and setLoop hands the loop to the deck's own tape, keeping the re-seek only for where there is none
-  const s0 = html.indexOf('  setLoop(beats, roll, landed){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
+  const s0 = html.indexOf('  setLoop(beats, roll, landed, at){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
   assert.ok(s0 > 0 && s1 > s0, 'FX.setLoop is where the test looks');
   const body = html.slice(s0, s1);
-  assert.ok(/const took = taped && LOOPER\.arm\(b\.start, b\.len, roll \? 'roll' : 'loop', slot\)/.test(body), 'armed on the record on air\'s own tape');
+  assert.ok(/const took = taped && (\(!kept \|\| LOOPER\.have\(slot\) >= d\.a\.currentTime - at\) && )?LOOPER\.arm\(b\.start, b\.len, roll \? 'roll' : 'loop', slot\)/.test(body), 'armed on the record on air\'s own tape');
   assert.ok(/if \(!took\) this\._legacyPoll\(\);/.test(body), 'and the re-seek only where the tape cannot take it');
   assert.ok(/const taped = LOOPER\.ok\(slot\) && LOOPER\.open\(\) && !!LOOPER\.tapes\[slot\];/.test(body), 'taped only by this deck\'s own tape');
 });
@@ -14242,7 +14683,7 @@ test('a roll the tape had not yet taken never moves the deck on release — it p
 test('halving, doubling and the loop itself are sized at the record\'s tempo — through FX._resizeTo and FX.setLoop themselves (B)', () => {
   const m0 = html.indexOf('  mediaBpm(d){'), m1 = html.indexOf('\n', m0);
   const r0 = html.indexOf('  _resizeTo(beats){'), r1 = html.indexOf('  /* `byCommit`', r0);
-  const s0 = html.indexOf('  setLoop(beats, roll, landed){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
+  const s0 = html.indexOf('  setLoop(beats, roll, landed, at){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
   assert.ok(m0 > 0 && r0 > 0 && r1 > r0 && s0 > 0 && s1 > s0, 'FX.mediaBpm / _resizeTo / setLoop are where the test looks');
   const sr = 48000;
   for (const r of [0.75, 1, 1.032, 1.25]){
@@ -14266,8 +14707,35 @@ test('halving, doubling and the loop itself are sized at the record\'s tempo —
   }
 });
 
+test('a loop brought back by a restart is cut at its OWN in-point — the tape where it holds that far back, else the re-seek loop', () => {
+  const m0 = html.indexOf('  mediaBpm(d){'), m1 = html.indexOf('\n', m0);
+  const s0 = html.indexOf('  setLoop(beats, roll, landed, at){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
+  const run = have => {
+    const armed = [];
+    let legacy = 0;
+    const deck = { a: { currentTime: 6.4, playbackRate: 1, seeking: false, readyState: 4 } };
+    const LOOPER = { engaged: () => false, ok: () => true, open: () => true, tapes: [{}], have: () => have, cancel(){},
+      arm(start, len){ armed.push([start, len]); return true; } };
+    const fx = Object.assign({ loop: null, _latchGen: 0, bpm: () => 124, grid: () => 0.3, hand(){}, _legacyPoll(){ legacy++; }, _latchLanded(){} },
+      new Function('LOOPER', 'activeDeck', 'player', 'DECKS', 'AE', 'VINYL', 'HAPTICS', 'beatLen', 'loopTempo', 'loopInPoint', 'loopBounds',
+        'return {' + html.slice(m0, m1 + 1) + html.slice(s0, s1) + '};')(
+        LOOPER, () => deck, { playing: true }, { handSlot: () => 1 }, { active: 0 }, { drop(){} }, { pulse(){} },
+        S.beatLen, S.loopTempo, S.loopInPoint, S.loopBounds));
+    fx.setLoop(4, false, true, 5.82);
+    return { loop: fx.loop, armed, legacy };
+  };
+  const fresh = run(0.5);                      // a fresh page's tape holds half a second: not back to 5.82
+  assert.equal(fresh.loop.start, 5.82, 'the saved in-point, not the grid line under the playhead');
+  assert.ok(Math.abs(fresh.loop.len - 4 * 60 / 124) < 1e-9);
+  assert.equal(fresh.armed.length, 0, 'never armed on tape that does not reach the in-point');
+  assert.equal(fresh.legacy, 1, 'the re-seek loop holds it instead');
+  const held = run(3);
+  assert.deepEqual(held.armed.map(a => a[0]), [5.82], 'tape that holds it: armed there');
+  assert.equal(held.legacy, 0);
+});
+
 test('a jump\'s re-latch belongs to the record that jumped: the hand on the other deck does not refuse it, and nothing strands the covering loop (1)', () => {
-  const s0 = html.indexOf('  setLoop(beats, roll, landed){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
+  const s0 = html.indexOf('  setLoop(beats, roll, landed, at){'), s1 = html.indexOf('  /* THE LEGACY WRAP RUNS ON ITS OWN CLOCK.', s0);
   assert.ok(/if \(!landed && typeof DECKS !== 'undefined' && DECKS\.handSlot\(\) !== AE\.active\) return;/.test(html.slice(s0, s1)),
     'only a hand\'s own press is refused by the hand\'s focus');
   const l0 = html.indexOf('  _latchLanded(d, beats, roll){'), l1 = html.indexOf('  _rolling(d)', l0) > 0 ? html.indexOf('\n  },', l0) : -1;

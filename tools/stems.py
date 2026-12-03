@@ -3,9 +3,11 @@
 
 For every track it writes a `mix.stems` block: four compact loudness envelopes,
 one per source — drums, bass, vocals, other — obtained by running Demucs
-(htdemucs) offline and reducing each separated stem to the SAME 12 Hz,
-p95-normalized, single-digit envelope the catalog already ships for the
-band-energy score (`env`). A 4-minute track is a few KB raw and gzips to a few
+(htdemucs) offline and reducing each separated stem to a 12 Hz,
+p95-normalized, single-digit envelope of the same shape as the band-energy
+score (`env`) — but not the same rate: a stem step is sr/12 samples, exactly
+12.000 Hz, while the score's step is 7 STFT hops, 12.3047 Hz. Each says its
+own `hz`, and readers pair them by time (t·hz), never by index. A 4-minute track is a few KB raw and gzips to a few
 hundred bytes per stem, so the whole set costs almost nothing on the wire.
 
 Why offline: true source separation is a neural model (hundreds of MB, GPU-happy)
@@ -63,7 +65,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CATALOG_PATH = Path("docs/catalog.json")
 AUDIO_ROOT = Path("docs/audio")
 STEMS_VERSION = 2            # v2: + hits (the drum chart: kick / snare / hat onsets)
-ENV_HZ = 12.0                 # match the band-energy score's rate
+ENV_HZ = 12.0                 # exactly 12.000 Hz (sr/12 samples a step); the score runs at 12.3047 — pair by time, not index
 DEMUCS_MODEL = "htdemucs"     # 4-stem: drums / bass / other / vocals
 # catalog key ↔ Demucs stem filename
 STEM_FILES = {"d": "drums", "b": "bass", "v": "vocals", "o": "other"}
@@ -71,8 +73,9 @@ STEM_FILES = {"d": "drums", "b": "bass", "v": "vocals", "o": "other"}
 
 def stem_env(mono, sr, hz=ENV_HZ):
     """Reduce one stem's mono samples to a 12 Hz loudness envelope digit-string,
-    p95-normalized and clipped to 0..9 — the EXACT shape features.band_env emits
-    for the spectral score, so the player samples stems and bands the same way.
+    p95-normalized and clipped to 0..9 — the same shape features.band_env emits
+    for the spectral score (at its own 12.3047 Hz), so the player samples stems
+    and bands the same way, each at its own `hz`.
     Returns None if the stem is too short to make a meaningful envelope."""
     mono = np.asarray(mono, dtype=float)
     step = max(1, int(round(sr / hz)))
