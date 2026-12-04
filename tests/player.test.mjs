@@ -15456,6 +15456,22 @@ test('the screen warm-up looks scroll: a hundred-odd rooms are never centred off
   assert.doesNotMatch(rule, /align-content:center(?!;)/, 'never a bare centre, which clips the first rows');
 });
 
+test('a held tape loop is saved on the element clock, and a resume rolls the tapes before the record moves', () => {
+  // PERSIST._pos, run against stubs: the loop's place is the element's time folded onto the loop
+  const i0 = html.indexOf('  _pos(){'), body = html.slice(html.indexOf('{', i0) + 1, html.indexOf('\n  },', i0));
+  const pos = (ct, L) => new Function('activeDeck', 'LOOPER', 'AE', 'waveDeckTime', body)(
+    () => ({ a: { currentTime: ct } }), L, { active: 0, ctx: { currentTime: 123 } }, () => -1);
+  const L = { on: true, deck: 0, mode: 'loop', start: 20, len: 2, handAt: 0, deckRate: 1 };
+  assert.ok(Math.abs(pos(25.3, L) - 21.3) < 1e-9, 'two laps and 1.3 s on: 1.3 s into the loop, by the element');
+  assert.equal(pos(19.9, L), -1, 'short of the in-point: the context clock\'s place (waveDeckTime), as the needle reads it');
+  assert.equal(pos(25.3, Object.assign({}, L, { mode: 'roll' })), -1, 'a roll is the needle\'s business');
+  assert.equal(pos(25.3, Object.assign({}, L, { on: false })), 25.3, 'no loop: the playhead');
+  // RESUME: the tapes are opened in the tap and on every look until the record moves
+  const rs = html.slice(html.indexOf('const RESUME = {'), html.indexOf('  _lock(A, B, pA, pB, tA, gen){') > 0 ? html.indexOf('  async _lock(') : undefined);
+  assert.ok(/if \(p\.loop && typeof LOOPER !== 'undefined' && !IS_IOS\) LOOPER\.open\(\);[^\n]*\n\s*player\.resume\(\);/.test(rs), 'opened inside the tap, before play');
+  assert.ok(/if \(p\.loop && !tA && typeof LOOPER !== 'undefined' && !IS_IOS\) LOOPER\.open\(\);/.test(rs), 'and again on each look until the record moves');
+});
+
 /* SETTLE EVERY ASYNC TEST BEFORE THE TOTALS, not only those written above the
    mid-file await. One written below it printed its FAIL after the summary
    line, and the exit code had already been read as 0: a red async test went
