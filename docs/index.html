@@ -14810,7 +14810,16 @@ const PERSIST = {
     const d = activeDeck();
     if (!d) return 0;
     let p = (d._seekPending && isFinite(d._landAt)) ? d._landAt : d.a.currentTime;
-    if (typeof LOOPER !== 'undefined' && LOOPER.on && LOOPER.deck === AE.active && AE.ctx) p = waveDeckTime(p, LOOPER, AE.ctx.currentTime);
+    /* …FOLDED ON THE ELEMENT'S OWN CLOCK. The tape cut its loop at the frame the
+       in-point passed and repeats it every len/rate seconds while the element
+       runs on at rate, so the loop's place IS the element's time folded onto
+       the loop — read on the same clock as the other deck's. The needle's
+       waveDeckTime dates it on the context clock instead, which sits a varying
+       10-20 ms off the element clocks: saved that way, a restart's phase lock
+       put the hand's record back that far off the loop. */
+    if (typeof LOOPER !== 'undefined' && LOOPER.on && LOOPER.deck === AE.active && LOOPER.mode === 'loop' && LOOPER.len > 0
+        && isFinite(LOOPER.start) && p >= LOOPER.start) p = LOOPER.start + ((p - LOOPER.start) % LOOPER.len);
+    else if (typeof LOOPER !== 'undefined' && LOOPER.on && LOOPER.deck === AE.active && AE.ctx) p = waveDeckTime(p, LOOPER, AE.ctx.currentTime);
     return isFinite(p) ? p : 0;
   },
   /* THE SESSION MIRROR. IndexedDB stays the durable copy, but its write is
@@ -15020,6 +15029,7 @@ const RESUME = {
     this.hide();
     const gen = ++this._gen, air = AE.active, idle = 1 - air;
     if (!full && DECKS.fader.x !== air) DECKS.setFader(air, 'restore');   // the record on air alone: the handle home
+    if (p.loop && typeof LOOPER !== 'undefined' && !IS_IOS) LOOPER.open();   // before the record moves: see _after
     player.resume();
     if (p.idle && p.idle.rolling && AE.graphLive && AE.decks && DECKS.track(idle)) DECKS.play(idle);
     if (p.open){
@@ -15040,6 +15050,14 @@ const RESUME = {
     const look = () => {
       if (gen !== this._gen) return;
       const A = activeDeck();
+      /* THE TAPES ROLL BEFORE THE RECORD DOES. A held loop is laid a run-in short
+         of its in-point so the tape holds the in-point when it is cut — but a
+         fresh page's tapes were only opened by the cut itself (setLoop), and a
+         tape opened that instant holds nothing: the cut was refused and the
+         re-seek loop took it, every wrap a seek that slid A 10-20 ms against
+         the hand's record. Opened here, from the tap on (idempotent; a deck
+         not in the graph yet is opened on the next look). */
+      if (p.loop && !tA && typeof LOOPER !== 'undefined' && !IS_IOS) LOOPER.open();
       if (!tA && A && !A.a.paused && !A._seekPending){
         const ct = A.a.currentTime;
         if (last >= 0 && ct > last){
