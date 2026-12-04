@@ -23382,6 +23382,8 @@ const SEAM_CUE_LAT = 0.30;
    close B must be for fire() to skip its own placement write (a seek, a
    flush and a 'waiting' on a deck about to play; the take pulls the rest). */
 const SEAM_WAKE_S = 1.8, SEAM_WAKE_MIN = 0.3, SEAM_WAKE_TOL = 0.005;
+// how far a woken B may sit from fire()'s roll point and still be pulled rather than sought: under seamTake's 40 ms seek line
+const SEAM_PARK_PULL = 0.030;
 // WHERE B SHOULD BE for A at tA — the plan's own grid relation, phase-true.
 // Through the armed window both decks play at the seam's f = 0 rates (A at
 // glideRates' rateA, which is 1 there, B at rateB, both times the same pitch
@@ -27297,7 +27299,18 @@ const MIXER = {
        a pipeline flush and the spec's 'waiting' at the seam's entry, which is
        what the soak flagged — for a few milliseconds the take pulls in. */
     const rollAt = p.type === 'beatmix' ? this._rollPoint(p, od.a.currentTime) : handCue;
-    if (!cue && !(p.type === 'beatmix' && Math.abs(nd.a.currentTime - rollAt) < SEAM_WAKE_TOL)) try {
+    /* …NOR WHEN IT IS NEARLY THERE. The wake parks B at the point the exit's
+       bar line would roll it from; fire() runs a frame or a stalled task
+       after that line, so its point is that much further in — 16 ms in the
+       soak — and the old 5 ms tolerance answered with the very seek the wake
+       exists to spare: a pipeline flush, play() on readyState 1, 'waiting' at
+       the entry. Within SEAM_PARK_PULL the take PULLS the difference by tempo
+       while B is still silent (seamTake: a pull below its 40 ms seek line),
+       and the start-latency learner is told the offset it was handed. */
+    const parked = p.type === 'beatmix' && !cue && nd.a.paused && !nd.a.seeking && nd.a.readyState >= 2
+      && Math.abs(nd.a.currentTime - rollAt) < SEAM_PARK_PULL;
+    this._parkOff = parked ? rollAt - nd.a.currentTime : 0;
+    if (!cue && !parked) try {
       nd.a.currentTime = rollAt;
     } catch (e){}
     this._firstErr = !cue;
@@ -27788,7 +27801,7 @@ const MIXER = {
        instead of being learned as a fraction of a beat.) */
     if (this._firstErr && this._errs.length >= 2){
       this._firstErr = false;
-      const first = median(this._errs);
+      const first = median(this._errs) - (this._parkOff || 0);   // (a parked B's known offset is no latency)
       if (Math.abs(first) < 0.08) this._startLat = clamp((this._startLat || 0) + first * 0.5, 0, 0.08);
     }
     /* TAKING THE LOCK happens here, not in run(): the align is a seek RELATIVE
