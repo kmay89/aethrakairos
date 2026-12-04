@@ -15448,6 +15448,14 @@ test('photosensitivity: the notice is on the first-run card and in the help', ()
   assert.ok(/<b>Photosensitivity\.<\/b>/.test(html), 'help carries the notice');
 });
 
+test('the screen warm-up looks scroll: a hundred-odd rooms are never centred off both edges of a card that cannot move', () => {
+  const rule = html.slice(html.indexOf('#warmup .wu-grid{'), html.indexOf('}', html.indexOf('#warmup .wu-grid{')));
+  assert.ok(rule.length > 20, 'the grid rule is there');
+  assert.match(rule, /overflow-y:auto/, 'the grid scrolls');
+  assert.match(rule, /align-content:start;align-content:safe center/, 'centred only when it fits, from the top where `safe` is unknown');
+  assert.doesNotMatch(rule, /align-content:center(?!;)/, 'never a bare centre, which clips the first rows');
+});
+
 /* SETTLE EVERY ASYNC TEST BEFORE THE TOTALS, not only those written above the
    mid-file await. One written below it printed its FAIL after the summary
    line, and the exit code had already been read as 0: a red async test went

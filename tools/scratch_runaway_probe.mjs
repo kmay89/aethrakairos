@@ -72,17 +72,24 @@ const seat = await page.waitForFunction('window.__mb8Vinyl && window.__mb8Vinyl 
   .then(() => page.evaluate('window.__mb8Vinyl')).catch(() => 'none');
 R('the platter worklet is seated', seat === 'worklet', 'seat=' + seat);
 if (seat !== 'worklet'){ await browser.close(); server.close(); process.exit(1); }
-await page.evaluate(() => { activeDeck().a.loop = true; if (typeof FX !== 'undefined') FX.auto = false; });
-
-await page.evaluate(() => { activeDeck().a.loop = true; if (typeof FX !== 'undefined') FX.auto = false;
-  const h = VINYL.for(AE.active), on = h._onReport.bind(h); window.__rep = null;
-  h._onReport = r => { if (window.__rep && r && typeof r.lag === 'number') window.__rep.push({ at: r.at, lag: r.lag }); return on(r); }; });
+/* the record repeats the way a listener sets it (repeat-one: the element's own seamless
+   loop, which the player keeps in step — a bare a.loop = true is put back at the next
+   track start or hand-off), and BOTH platters are listened to, so the bench never reads
+   a deck nobody is touching */
+await page.evaluate(() => { player.repeat = 'one'; syncLoopFlag(); if (typeof FX !== 'undefined') FX.auto = false;
+  window.__rep = null;
+  for (const i of [0, 1]){
+    const h = VINYL.for(i), on = h._onReport.bind(h);
+    h._onReport = r => { if (window.__rep && r && typeof r.lag === 'number') window.__rep.push({ at: r.at, lag: r.lag }); return on(r); };
+  } });
+// tape behind the record for the first case's 1.6 s drag back: a record a second in has none to give
+await page.waitForFunction('activeDeck().a.currentTime > 3', null, { timeout: 15000 }).catch(() => {});
 
 /* one case: grab, 2× back for 0.8 s, then `v`× for `sec` s at `hz`, exact or on whole pixels; the record's place from the reports */
 const drag = (v, hz, px, sec) => page.evaluate(async ({ v, hz, px, sec }) => {
   const h = VINYL.for(AE.active), g = { cx: 120, cy: 120, r: 36 }, sleep = ms => new Promise(r => setTimeout(r, ms));
   VINYL.slip = true; VINYL.arm(true);
-  if (!h.rolling()){ try { const d = AE.decks[AE.active]; d.a.loop = true; await d.a.play(); } catch (e){} await sleep(400); }
+  if (!h.rolling()){ try { player.repeat = 'one'; syncLoopFlag(); await AE.decks[AE.active].a.play(); } catch (e){} await sleep(400); }
   const at = th => { let x = g.cx + g.r * Math.cos(th), y = g.cy + g.r * Math.sin(th); if (px){ x = Math.round(x); y = Math.round(y); } return [x, y]; };
   const turn = m => m / VINYL_REV_SEC * 2 * Math.PI;   // seconds of music → radians (the hand's gain is 1)
   let th = 0, [x0, y0] = at(0);

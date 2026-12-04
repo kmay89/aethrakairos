@@ -1329,6 +1329,13 @@ if (want('warm')){
    * early, a working meter shows 0.2 and this reads as a bug in the meter
    * rather than in the probe; that is exactly what it did first time. */
   await booth.bringToFront();
+  /* …and from a meter at rest. The touch on the picture above was a second
+   * screen beside the booth's own hand: two hands, a third of the meter, and
+   * a ramp still draining when the sixty land — read as their doing. (It went
+   * unread for as long as the look picker above hung its first rows off the
+   * card and the click there threw.) */
+  await booth.waitForFunction(() => WARM.v < 0.005 && togetherness(WARM.taps, Date.now(), WARM.WINDOW_MS).n === 0,
+    null, { timeout: 8000 }).catch(() => {});
   await booth.evaluate(() => {
     const now = Date.now();
     for (let i = 0; i < 60; i++) WARM.taps.push({ id: 'n-one-thumb', at: now - i * 15 });

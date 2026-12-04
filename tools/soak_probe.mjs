@@ -169,6 +169,10 @@ await page.evaluate(() => {
     if (MIXER.phase !== 'running' && MIXER.phase !== 'manual'){ z.done = true; return; }
     const tB = z.nd.a.currentTime, tA = z.od.a.currentTime;
     if (z.rolledAt == null && !z.nd.a.paused && tB !== z.b0) z.rolledAt = AE.ctx.currentTime - (tB - z.b0) / (z.nd.a.playbackRate || 1);
+    /* a record that has run out has no bar to be true to: a hand that holds a seam past the
+       outgoing record's last bars (a starved timer turns its 3 s hold into 10) leaves A's clock
+       standing at its end while B rolls on — read as -100 ms of "flam" that nobody can hear */
+    if (z.od.a.ended || z.od.a.duration - tA < 0.3){ z.ranOut = true; return; }
     const ms = ((tA - z.p.startA) / z.p.spbA - (tB - z.p.startB) / z.p.spbB) * z.p.spbB * 1000;
     if (MIXER._latched && z.latch == null) z.latch = ms;
     if (MIXER._latched) z.end = ms;
@@ -393,7 +397,7 @@ const S = await page.evaluate(() => {
     mixes: window.__mixCompleted || 0, cur: player.tracks[player.cur] && player.tracks[player.cur].title,
     // seams that fired on a pre-rolled cue (MIXER._cueRoll) — none where the entries have no runway
     cued: window.__mixCued || 0, uncued: window.__mixUncued || null,
-    seams: s.seams.map(z => ({ lead: z.rolledAt == null ? null : +((z.t0 - z.rolledAt) * 1000).toFixed(0), latch: z.latch, end: z.end, by: z.by })),
+    seams: s.seams.map(z => ({ lead: z.rolledAt == null ? null : +((z.t0 - z.rolledAt) * 1000).toFixed(0), latch: z.latch, end: z.end, by: z.by, ranOut: !!z.ranOut })),
     woken: window.__mixWoken || 0 };
 });
 await page.evaluate(() => { player.pause && player.pause(); });
@@ -431,7 +435,7 @@ if (S.jumps.length) console.log('jumps: ' + S.jumps.map(j => `${j.t.toFixed(2)}s
 if (S.ev.length) console.log('media events: ' + S.ev.map(e => `${e.t.toFixed(1)}s ${'AB'[e.deck]}${e.onAir ? '*' : ''} ${e.type}@${e.ct}`).join(' · '));
 if (S.loads.length) console.log('loads: ' + S.loads.map(l => `${l.t.toFixed(1)}s ${'AB'[l.deck]}${l.onAir ? '*' : ''} @${l.at} ← ${l.by}`).join('\n       '));
 if (S.heals.length) console.log('system lines: ' + S.heals.map(h => `${h.t.toFixed(1)}s ${h.msg}`).join(' · '));
-console.log('beatmix seams: ' + (S.seams.map((z, i) => `#${i + 1} (${z.by}) B rolled ${z.lead == null ? '?' : z.lead + ' ms'} before its fader · bar-true ${z.latch == null ? '-' : z.latch.toFixed(1)} ms at the latch, ${z.end == null ? '-' : z.end.toFixed(1)} ms at the end`).join(' · ') || 'none') + ` · ${S.woken} parked deck(s) woken`);
+console.log('beatmix seams: ' + (S.seams.map((z, i) => `#${i + 1} (${z.by}) B rolled ${z.lead == null ? '?' : z.lead + ' ms'} before its fader · bar-true ${z.latch == null ? '-' : z.latch.toFixed(1)} ms at the latch, ${z.end == null ? '-' : z.end.toFixed(1)} ms at the end${z.ranOut ? ' (A ran out under the seam: read to its last bars)' : ''}`).join(' · ') || 'none') + ` · ${S.woken} parked deck(s) woken`);
 console.log(`long tasks ≥200 ms: ${S.lt.length}${S.lt.length ? ' (max ' + Math.max(...S.lt) + ' ms, median ' + S.lt.sort((a, b) => a - b)[S.lt.length >> 1] + ' ms)' : ''}`);
 console.log('');
 

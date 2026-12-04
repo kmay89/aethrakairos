@@ -567,21 +567,41 @@ if (!ONLY || ONLY === 'taint'){
   const s9 = await page.evaluate(async t => {
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const tr = player.tracks[t]; tr.url = tr.url.replace('/cors/', '/flaky/');
-    for (const d of AE.decks) d.a.addEventListener('error', () => { window.__lastErr = d.a.error ? d.a.error.code + ' ' + (d.a.error.message || '') : '?'; }, true);
+    /* A CHROMIUM THAT FAILS THE RANGE ITSELF. Newer Chromium no longer stalls on
+       the refused range (below): it fails the element as a NETWORK error (code 2,
+       PIPELINE_ERROR_READ), which the app rightly rebuffers in place — and the
+       WebKit answer this bench is for never runs. So, on the flaky record and only
+       there, Chromium's report is caught ahead of the app's (a capturing listener
+       at the target runs first) and handed on as the error WebKit gives for the
+       same response: code 4. */
+    window.__chromiumErr = null;
+    for (const d of AE.decks) d.a.addEventListener('error', e => {
+      const code = d.a.error ? d.a.error.code : 0;
+      if (e.isTrusted && code === 2 && /\/flaky\//.test(d.a.currentSrc || d.a.src || '')){
+        e.stopImmediatePropagation();
+        window.__chromiumErr = code + ' ' + (d.a.error.message || '');
+        Object.defineProperty(d.a, 'error', { get: () => ({ code: 4, message: 'CORS (as WebKit reports it)' }), configurable: true });
+        setTimeout(() => d.a.dispatchEvent(new Event('error')), 0);
+        return;
+      }
+      window.__lastErr = d.a.error ? d.a.error.code + ' ' + (d.a.error.message || '') : '?';
+    }, true);
     player.playIndex(t);
     for (let k = 0; k < 80 && !(activeDeck().a.currentTime > 1.2); k++) await sleep(100);
     const graphed = AE.graphLive, at = activeDeck().a.currentTime;
     const d0 = activeDeck();
     try { d0.a.currentTime = d0.a.duration - 6; } catch (e){}   // far ahead: a new ranged request, without the header
-    for (let k = 0; k < 20 && !window.__lastErr; k++) await sleep(100);
+    for (let k = 0; k < 20 && !window.__lastErr && !window.__chromiumErr; k++) await sleep(100);
+    if (window.__chromiumErr) for (let k = 0; k < 10 && !window.__lastErr; k++) await sleep(50);
     /* WEBKIT FAILS THE ELEMENT HERE, Chromium does not. WebCoreNSURLSession
        folds every response's CORS result into one sticky flag, and one failed
        range fails the player as MEDIA_ERR_SRC_NOT_SUPPORTED (code 4); Chromium
-       retries the range quietly and the element just stalls. So where no error
-       came, the probe delivers WebKit's — the element's own error, code 4 —
-       and what is held to account is the app's answer to it. */
-    const synth = !window.__lastErr;
-    if (synth){
+       retries the range quietly and the element just stalls (or, newer, fails
+       it as a network error — translated above). So where no error came, the
+       probe delivers WebKit's — the element's own error, code 4 — and what is
+       held to account is the app's answer to it. */
+    const synth = !window.__lastErr ? true : window.__chromiumErr ? 'for ' + window.__chromiumErr : false;
+    if (synth === true){
       Object.defineProperty(d0.a, 'error', { get: () => ({ code: 4, message: 'CORS (as WebKit reports it)' }), configurable: true });
       d0.a.dispatchEvent(new Event('error'));
     }
